@@ -31,7 +31,7 @@ Cat MCP 服务器依赖于以下开源项目。此处列出其许可信息。
 | [j0hanz/filesystem-mcp](https://github.com/j0hanz/filesystem-mcp) | MIT | 文件操作模式参考 |
 | [njbrake/filesystem-mcp-server](https://github.com/njbrake/filesystem-mcp-server) | MIT | Docker 构建参考 |
 | [modelcontextprotocol/servers](https://github.com/modelcontextprotocol/servers) | MIT | 官方 MCP 服务参考 |
-| [desktop-commander/remote-desktop-commander](https://github.com/desktop-commander/remote-desktop-commander) | MIT | 远端桌面参考 |
+| [desktop-commander/remote-desktop-commander](https://github.com/desktop-commander/remote-desktop-commander) | 专有/非开源 | 远端桌面参考（仅公开 README） |
 
 ## Docker Base Images
 
