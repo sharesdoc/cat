@@ -151,7 +151,7 @@ class StateManager:
 
     SCHEMA_VERSION = SCHEMA_VERSION
 
-    def __init__(self, db_path: str = "/var/lib/cat/state.db") -> None:
+    def __init__(self, db_path: str = "/var/lib/cat/state.db", *, check_same_thread: bool = True) -> None:
         # 依据: Task-R-20261126012656439-P0
         self._db_path = db_path
 
@@ -160,7 +160,7 @@ class StateManager:
         if parent and not os.path.exists(parent):
             os.makedirs(parent, exist_ok=True)
 
-        self._conn = sqlite3.connect(db_path)
+        self._conn = sqlite3.connect(db_path, check_same_thread=check_same_thread)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         # 物理外键禁用：REFERENCES 仅作文档性声明，引用完整性由应用层保证
@@ -596,6 +596,11 @@ class StateManager:
             CatError: ``REQUEST_ID_CONFLICT`` — 同 request_id 但 input_digest 不同。
         """
         # 依据: CAT-19
+        # 先提交可能存在的隐式事务（WAL 模式下 INSERT/SELECT 的副作用）
+        try:
+            self._conn.commit()
+        except Exception:
+            pass
         # 使用显式事务防止 SELECT → INSERT 之间的竞态
         self._conn.execute("BEGIN IMMEDIATE")
         try:

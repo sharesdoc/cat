@@ -316,6 +316,13 @@ class AuthMiddleware:
         # If auth is not required and this is a loopback request, allow
         if not self._config.auth.require_auth and _is_loopback_request(scope):
             logger.debug("Auth bypassed: loopback request with require_auth=False")
+            # Set default subject for downstream SubjectContextMiddleware
+            scope["user"] = scope.get("user", "local-dev")
+            scope["auth_info"] = {
+                "client_id": "local-dev",
+                "subject": "local-dev",
+                "scopes": None,
+            }
             await self._app(scope, receive, send)
             return
 

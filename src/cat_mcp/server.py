@@ -190,28 +190,8 @@ def cat_tool(
 
 
 # ---------------------------------------------------------------------------
-# AccessChecker singleton (module-level for tool handler access)
-# ---------------------------------------------------------------------------
-
-_access_checker: Any = None
-
-
-def get_access_checker() -> Any:
-    """Return the global ``AccessChecker`` instance.
-
-    Raises:
-        RuntimeError: If ``create_app`` has not been called yet.
-    """
-    # 依据: Task-R-20261126012656441-P0
-    if _access_checker is None:
-        raise RuntimeError(
-            "AccessChecker not initialised — call create_app() first"
-        )
-    return _access_checker
-
-
-# ---------------------------------------------------------------------------
 # Tool implementations
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 
 
@@ -370,10 +350,10 @@ def create_app(
     # AccessChecker (ACL)
     # ------------------------------------------------------------------
     # 依据: Task-R-20261126012656441-P0
-    from cat_mcp.acl import AccessChecker
+    from cat_mcp.acl import AccessChecker, set_access_checker
 
-    global _access_checker
-    _access_checker = AccessChecker(manager)
+    checker = AccessChecker(manager)
+    set_access_checker(checker)
 
     # ------------------------------------------------------------------
     # QuotaManager (统一配额)
@@ -383,6 +363,14 @@ def create_app(
 
     _quota_mgr = QuotaManager(config.limits)
     set_quota_manager(_quota_mgr)
+
+    # ------------------------------------------------------------------
+    # SensitiveFileChecker — global singleton for sensitive-file protection
+    # ------------------------------------------------------------------
+    # 依据: CAT-11
+    from cat_mcp.fs.sensitive import SensitiveFileChecker, set_checker
+
+    set_checker(SensitiveFileChecker())
 
     # ------------------------------------------------------------------
     # Write lock manager (CAT-17) — concurrency control for write operations
@@ -446,7 +434,7 @@ def create_app(
     # 依据: Task-R-20261126012656444-P0
     from cat_mcp.workspace import WorkspaceManager, _register_cat_workspace_tools
 
-    _workspace_mgr = WorkspaceManager(manager, _access_checker, idle_seconds=config.limits.workspace_idle_seconds)
+    _workspace_mgr = WorkspaceManager(manager, checker, idle_seconds=config.limits.workspace_idle_seconds)
     _register_cat_workspace_tools(server, _workspace_mgr)
 
     # ------------------------------------------------------------------

@@ -226,3 +226,32 @@ def _now_str() -> str:
     """
     dt = datetime.now(timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+# ---------------------------------------------------------------------------
+# AccessChecker singleton (module-level for tool handler access)
+# ---------------------------------------------------------------------------
+
+_access_checker: "AccessChecker | None" = None
+
+
+def get_access_checker() -> "AccessChecker":
+    """Return the global ``AccessChecker`` instance.
+
+    Raises:
+        RuntimeError: If ``set_access_checker`` has not been called yet.
+    """
+    if _access_checker is None:
+        raise RuntimeError(
+            "AccessChecker not initialised — call set_access_checker() first"
+        )
+    return _access_checker
+
+
+def set_access_checker(checker: "AccessChecker") -> None:
+    """Set the global ``AccessChecker`` singleton.
+
+    Called by :func:`create_app` in ``server.py`` after initialization.
+    """
+    global _access_checker
+    _access_checker = checker
