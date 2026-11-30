@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import secrets
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
@@ -193,9 +194,12 @@ class StateManager:
 
     SCHEMA_VERSION = SCHEMA_VERSION
 
-    def __init__(self, db_path: str = "/var/lib/cat/state.db", *, check_same_thread: bool = True) -> None:
+    def __init__(self, db_path: str = "/var/lib/cat/state.db", *, check_same_thread: bool = False) -> None:
         # 依据: Task-R-20261126012656439-P0
         self._db_path = db_path
+        # 线程安全：耗时只读工具经 anyio 工作线程执行，共享同一 sqlite 连接，
+        # 故连接默认 check_same_thread=False，且所有公共方法由此可重入锁串行化。
+        self._lock = threading.RLock()
 
         # Ensure parent directory exists
         parent = os.path.dirname(db_path)
@@ -1013,3 +1017,25 @@ class StateManager:
             (before,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def _locked(fn: Any) -> Any:
+    """包装 StateManager 公共方法：在实例可重入锁内执行，保证跨线程串行访问连接。"""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self: "StateManager", *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
+# 对所有公共方法（含 close/run_migrations，不含 get_connection）加锁
+for _name, _fn in list(vars(StateManager).items()):
+    if (
+        callable(_fn)
+        and not _name.startswith("_")
+        and _name != "get_connection"
+    ):
+        setattr(StateManager, _name, _locked(_fn))

@@ -646,14 +646,14 @@ def _register_cat_search_text(
         timeout_seconds = float(quota.max_search_seconds)
 
         # 创建 TextSearcher 并执行搜索（传入 checker 确保敏感文件检查生效）
-        from cat_mcp.fs.reader import ReadAccess, run_read_audited
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited_threaded
 
         searcher = TextSearcher(
             root_path, sensitive_checker=get_checker(),
             access=ReadAccess(subject, project_id),
         )
         # 审计 success/denied/failure（路径为规范化的搜索起点；bytes 为返回匹配上下文字节数）
-        return run_read_audited(
+        return await run_read_audited_threaded(
             action="search", subject=subject, project_id=project_id,
             workspace_id=workspace_id, path=search_path, base=base,
             fn=lambda: searcher.search(

@@ -463,6 +463,7 @@ class DirectoryLister:
         page_offset = _decode_cursor(cursor)[0] if cursor else 0
         end = page_offset + limit
         page = all_entries[page_offset:end]
+        self._fill_child_counts(target_fd, base_path, page)
         has_more = end < len(all_entries)
 
         return {
@@ -543,12 +544,8 @@ class DirectoryLister:
                 if exclude_fn is not None and exclude_fn(name):
                     include_this = False
 
-                # 7. 计算子条目数（仅对目录且还有更深层时）
+                # 7. 子条目数延迟到分页之后，仅对当页目录条目计算（见 _fill_child_counts）
                 child_count = 0
-                if is_dir_entry and entry_allowed:
-                    child_count = self._count_children_filtered(
-                        dir_fd, name, rel_path,
-                    )
 
                 # 8. 如果通过过滤，构建条目并添加到结果
                 if include_this:
@@ -583,6 +580,47 @@ class DirectoryLister:
                         )
                     finally:
                         os.close(sub_fd)
+
+    def _fill_child_counts(
+        self,
+        target_fd: int,
+        base_path: str,
+        page: list[DirEntry],
+    ) -> None:
+        """只为当前页的目录条目计算 child_count（原地写回）。
+
+        扫描阶段不再对每个子目录统计子条目（那会让全部条目都付出一次
+        目录读取 + 敏感/授权检查），而是分页后仅对页内目录统计，结果与
+        原先逐条统计完全一致（同样的 gitignore/敏感/授权过滤）。
+
+        Args:
+            target_fd: 被列目录的 fd（页内条目路径相对它解析）。
+            base_path: 被列目录的工程相对路径（根为空串）。
+            page: 当前页条目。
+        """
+        prefix = base_path + "/" if base_path else ""
+        for e in page:
+            if e.type != "dir":
+                continue
+            # 授权判定与扫描阶段一致：无读授权的目录条目不会进入结果，
+            # 此处页内目录必然已通过授权，仍复用 allowed 保持同一口径。
+            if self._access is not None and not self._access.allowed(e.path):
+                continue
+            rel = e.path[len(prefix):] if prefix else e.path
+            parts = rel.split("/")
+            # 逐级 O_NOFOLLOW 打开，避免中间分量经符号链接逃逸
+            fds: list[int] = []
+            cur = target_fd
+            try:
+                for comp in parts[:-1]:
+                    cur = os.open(comp, _O_DIR_FLAGS, dir_fd=cur)
+                    fds.append(cur)
+                e.child_count = self._count_children_filtered(cur, parts[-1], e.path)
+            except OSError:
+                e.child_count = 0
+            finally:
+                for fd in fds:
+                    os.close(fd)
 
     def _count_children_filtered(
         self,
@@ -733,14 +771,14 @@ def _register_cat_directory_tools(
         sensitive_checker = get_checker()
 
         # 7. 创建 DirectoryLister（带路径前缀读授权）
-        from cat_mcp.fs.reader import ReadAccess, run_read_audited
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited_threaded
 
         lister = DirectoryLister(
             resolver, sensitive_checker, access=ReadAccess(subject, project_id)
         )
 
         # 8. 执行目录遍历；审计 success/denied/failure
-        return run_read_audited(
+        return await run_read_audited_threaded(
             action="list", subject=subject, project_id=project_id,
             workspace_id=workspace_id, path=path, base=path_base,
             fn=lambda: lister.list_directory(

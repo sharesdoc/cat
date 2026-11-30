@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import posixpath
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from cat_mcp.state import StateManager, parse_scopes
 
@@ -94,22 +94,47 @@ class AccessChecker:
         Returns:
             ``True`` 当所有校验通过，否则 ``False``。
         """
-        # 依据: Task-R-20261126012656441-P0
+        return self.path_matcher(subject, project_id, action)(path)
+
+    def path_matcher(
+        self,
+        subject: str,
+        project_id: str,
+        action: str,
+    ) -> "Callable[[str], bool]":
+        """返回对固定 (subject, project_id, action) 判定路径的函数。
+
+        工程/grant/OAuth scope 只在本方法内读取一次，返回的函数对每个路径
+        只做纯内存的前缀匹配，语义与逐次调用 :meth:`check` 完全一致
+        （校验顺序见 :meth:`check`）。供一次请求内批量判定大量路径使用
+        （如列大目录）；不跨请求缓存，授权变更在下次请求即生效。
+
+        Args:
+            subject: 已认证的主体标识。
+            project_id: 工程标识。
+            action: 请求的动作（见 :data:`ACTIONS`）。
+
+        Returns:
+            ``f(path) -> bool``。前置条件不满足时恒返回 ``False``。
+        """
+        def _deny(_path: str) -> bool:
+            return False
+
         # 1. action 合法性
         if action not in ACTIONS:
-            return False
+            return _deny
 
         # 2-3. 工程存在且启用
         project: dict[str, Any] | None = self._state.get_project(project_id)
         if project is None:
-            return False
+            return _deny
         if not project.get("enabled", 1):
-            return False
+            return _deny
 
         # 4. subject + project_id 有效 grant
         grants: list[dict[str, Any]] = self._state.get_grants(subject, project_id)
         if not grants:
-            return False
+            return _deny
 
         # 获取 OAuth scopes（可能为 None 表示 auth 绕过 / 本地开发）
         from cat_mcp.projects import get_current_auth_scopes
@@ -119,45 +144,48 @@ class AccessChecker:
             set(oauth_scopes) if oauth_scopes is not None else None
         )
 
-        # 规范化请求路径（折叠 "." / ".."）；越界或非法则 norm_path 为 None
-        norm_path: str | None = posixpath.normpath(path or ".")
-        if norm_path == ".." or norm_path.startswith("../"):
-            norm_path = None
+        def _match(path: str) -> bool:
+            # 规范化请求路径（折叠 "." / ".."）；越界或非法则 norm_path 为 None
+            norm_path: str | None = posixpath.normpath(path or ".")
+            if norm_path == ".." or norm_path.startswith("../"):
+                norm_path = None
 
-        # 逐 grant 校验
-        for grant in grants:
-            # 5. action 在 grant scopes 内
-            grant_scopes: set[str] = parse_scopes(grant.get("scopes", "read"))
-            if action not in grant_scopes:
-                continue
+            # 逐 grant 校验
+            for grant in grants:
+                # 5. action 在 grant scopes 内
+                grant_scopes: set[str] = parse_scopes(grant.get("scopes", "read"))
+                if action not in grant_scopes:
+                    continue
 
-            # 6. OAuth scope 交集：auth 未绕过时 action 必须在 OAuth scopes 内
-            if oauth_scope_set is not None and action not in oauth_scope_set:
-                continue
+                # 6. OAuth scope 交集：auth 未绕过时 action 必须在 OAuth scopes 内
+                if oauth_scope_set is not None and action not in oauth_scope_set:
+                    continue
 
-            # 7. 路径前缀校验：先折叠 ".."，再按路径段匹配（src 不匹配 src-evil），
-            #    越出工程根的路径一律拒绝。
-            if norm_path is None:
-                return False
-            allowed_raw: str = grant.get("allowed_prefixes", "/")
-            for prefix in allowed_raw.split(","):
-                raw_prefix = prefix.strip()
-                # 仅 "/"（或空）表示整个工程；"." 不是通配
-                if raw_prefix in ("", "/"):
-                    return True
-                prefix_norm = posixpath.normpath(raw_prefix.lstrip("/") or ".")
-                # "." 只精确匹配工程根路径本身，不匹配任何子路径
-                if prefix_norm == ".":
-                    if norm_path == ".":
+                # 7. 路径前缀校验：先折叠 ".."，再按路径段匹配（src 不匹配 src-evil），
+                #    越出工程根的路径一律拒绝。
+                if norm_path is None:
+                    return False
+                allowed_raw: str = grant.get("allowed_prefixes", "/")
+                for prefix in allowed_raw.split(","):
+                    raw_prefix = prefix.strip()
+                    # 仅 "/"（或空）表示整个工程；"." 不是通配
+                    if raw_prefix in ("", "/"):
                         return True
-                    continue
-                if prefix_norm == ".." or prefix_norm.startswith("../"):
-                    continue
-                if norm_path == prefix_norm or norm_path.startswith(prefix_norm + "/"):
-                    return True
+                    prefix_norm = posixpath.normpath(raw_prefix.lstrip("/") or ".")
+                    # "." 只精确匹配工程根路径本身，不匹配任何子路径
+                    if prefix_norm == ".":
+                        if norm_path == ".":
+                            return True
+                        continue
+                    if prefix_norm == ".." or prefix_norm.startswith("../"):
+                        continue
+                    if norm_path == prefix_norm or norm_path.startswith(prefix_norm + "/"):
+                        return True
 
-        # deny-by-default
-        return False
+            # deny-by-default
+            return False
+
+        return _match
 
     def has_any_grant(self, subject: str, project_id: str, action: str) -> bool:
         """*subject* 在 *project_id* 上是否有任一含 *action* 的有效 grant（不看路径前缀）。

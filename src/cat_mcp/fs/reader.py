@@ -224,6 +224,9 @@ class ReadAccess:
         self._subject = subject
         self._project_id = project_id
         self._memo: dict[str, bool] = {}
+        # 请求内路径判定函数：工程/grant 只读库一次（懒创建），之后逐路径纯内存匹配，
+        # 避免遍历大目录时每个新路径都查两次 sqlite；语义与 checker.check 一致。
+        self._match: Any = None
 
     def allowed(self, rel_path: str) -> bool:
         """判断主体是否可读工程相对路径 *rel_path*（工程根为 ``"."``）。
@@ -243,9 +246,15 @@ class ReadAccess:
                     self._checker.has_any_grant(self._subject, self._project_id, "read")
                 )
             else:
-                hit = bool(
-                    self._checker.check(self._subject, self._project_id, key, "read")
-                )
+                if self._match is None:
+                    factory = getattr(self._checker, "path_matcher", None)
+                    if factory is not None:
+                        self._match = factory(self._subject, self._project_id, "read")
+                    else:
+                        self._match = lambda p: self._checker.check(
+                            self._subject, self._project_id, p, "read"
+                        )
+                hit = bool(self._match(key))
             self._memo[key] = hit
         return hit
 
@@ -392,6 +401,36 @@ def run_read_audited(
         canon, nbytes = canonical_audit_path(path, base), 0
     log_read_audit(subject, project_id, action, "success", canon, workspace_id, nbytes)
     return result
+
+
+async def run_read_audited_threaded(**kwargs: Any) -> Any:
+    """在 anyio 工作线程中执行 :func:`run_read_audited`，避免耗时遍历阻塞事件循环。
+
+    - 先同步获取主体并发配额，超限直接抛 ``LIMIT_EXCEEDED``（不排队）；
+      无论成功或异常，均在 ``finally`` 中释放槽位。
+    - ``anyio.to_thread.run_sync`` 会复制当前 ``contextvars``，因此 subject 等
+      ContextVar 在线程内保持一致。
+    - 线程内访问 ``StateManager`` 由其内部可重入锁串行化。
+
+    Args:
+        **kwargs: 透传给 :func:`run_read_audited` 的关键字参数（必须含 ``subject``）。
+
+    Returns:
+        :func:`run_read_audited` 的返回值。
+
+    Raises:
+        CatError: 并发超限（``LIMIT_EXCEEDED``）或底层读操作抛出的业务异常。
+    """
+    import anyio.to_thread
+
+    from cat_mcp.fs.quota import check_concurrency, release_concurrency
+
+    subject = kwargs["subject"]
+    check_concurrency(subject)
+    try:
+        return await anyio.to_thread.run_sync(lambda: run_read_audited(**kwargs))
+    finally:
+        release_concurrency(subject)
 
 
 # ---------------------------------------------------------------------------

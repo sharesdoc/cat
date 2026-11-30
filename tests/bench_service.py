@@ -124,12 +124,12 @@ def _stats(vals: list[float]) -> dict:
     }
 
 
-async def _bench(url: str, pid: int, root: str, wide_exists: bool) -> dict:
+async def _bench(url: str, pid: int, root: str, wide_exists: bool, res: dict, flush) -> None:
+    """跑全部基准，结果写入传入的 *res*；NF11/12/13 完成即 ``flush()`` 落盘，并发段异常记 failed。"""
     import httpx
     from mcp.client.session import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
-    res: dict = {}
     peak = {"rss": _rss_kb(pid)}
     stop = threading.Event()
 
@@ -141,7 +141,7 @@ async def _bench(url: str, pid: int, root: str, wide_exists: bool) -> dict:
     threading.Thread(target=sampler, daemon=True).start()
     res["rss_idle_kb"] = peak["rss"]
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as hc:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as hc:
         async with streamable_http_client(url, http_client=hc) as st:
             async with ClientSession(st[0], st[1]) as s:
                 await s.initialize()
@@ -246,10 +246,13 @@ async def _bench(url: str, pid: int, root: str, wide_exists: bool) -> dict:
                 await search_case("search_common_literal_alpha", "alpha", 3)
                 await search_case("search_absent_literal_full_scan", "ZZZ_ABSENT_TOKEN_9q", 3)
 
+        res["rss_peak_kb"] = peak["rss"]
+        flush()  # NF11/12/13 结果先落盘，再做并发段
+
 
         # --- NF15 并发：每个任务各开会话，同一主体（loopback 默认主体）
         async def conc_task(i: int) -> tuple[bool, float, str]:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as hc2:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as hc2:
                 async with streamable_http_client(url, http_client=hc2) as st2:
                     async with ClientSession(st2[0], st2[1]) as s2:
                         await s2.initialize()
@@ -261,21 +264,26 @@ async def _bench(url: str, pid: int, root: str, wide_exists: bool) -> dict:
                         j = json.loads("".join(getattr(c, "text", "") for c in r.content))
                         code = (j.get("error") or {}).get("code", "") if not j.get("ok") else ""
                         return bool(j.get("ok")), ms, code
-        outs = await asyncio.gather(*[conc_task(i) for i in range(8)])
-        res["concurrency_8_parallel_searches"] = {
-            "ok": sum(1 for o in outs if o[0]),
-            "rejected": [o[2] for o in outs if not o[0]],
-            "latency_ms": [round(o[1], 1) for o in outs],
-        }
+        try:
+            outs = await asyncio.gather(*[conc_task(i) for i in range(8)])
+            res["concurrency_8_parallel_searches"] = {
+                "ok": sum(1 for o in outs if o[0]),
+                "rejected": [o[2] for o in outs if not o[0]],
+                "latency_ms": [round(o[1], 1) for o in outs],
+            }
+        except BaseException as exc:  # noqa: BLE001 - 并发段失败不得丢失前面结果
+            res["concurrency_8_parallel_searches"] = {
+                "failed": True, "error": f"{type(exc).__name__}: {exc}"[:500],
+            }
 
     stop.set()
-    res["rss_peak_kb"] = peak["rss"]
-    return res
+    res["rss_peak_kb"] = max(res.get("rss_peak_kb", 0), peak["rss"])
 
 
 def run(root: Path, out: Path) -> dict:
     """自举服务并跑全部基准，返回结果字典。"""
     port = _free_port()
+    res: dict = {}
     with tempfile.TemporaryDirectory(prefix="catbench-srv-") as tmp:
         cfg = Path(tmp) / "config.toml"
         cfg.write_text(
@@ -297,8 +305,14 @@ def run(root: Path, out: Path) -> dict:
                     time.sleep(0.1)
             else:
                 raise RuntimeError("server did not start: " + (Path(tmp) / "server.log").read_text()[-500:])
-            res = asyncio.run(_bench(f"http://127.0.0.1:{port}/mcp", proc.pid, str(root),
-                                     (root / "wide").is_dir()))
+            def flush() -> None:
+                out.write_text(json.dumps(res, indent=2, ensure_ascii=False))
+
+            try:
+                asyncio.run(_bench(f"http://127.0.0.1:{port}/mcp", proc.pid, str(root),
+                                   (root / "wide").is_dir(), res, flush))
+            except BaseException as exc:  # noqa: BLE001 - 任意异常都保留已得结果
+                res["bench_failed"] = f"{type(exc).__name__}: {exc}"[:500]
         finally:
             proc.terminate()
             try:

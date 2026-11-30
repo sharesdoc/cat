@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from pathlib import PurePosixPath
 from typing import ClassVar
 
@@ -148,6 +149,19 @@ class SensitiveFileChecker:
             for pattern in extra_deny:
                 self._rules.append((pattern, False))
 
+        # 预编译：把所有例外/拒绝模式（小写）各合并为一个正则。
+        # fnmatch.fnmatch 在 POSIX 上等价于 fnmatchcase(normcase(x))，
+        # normcase 为空操作，因此 fnmatch.translate 生成的正则与原逐条
+        # fnmatch 判定语义完全一致，只是省去每次调用的重复编译/缓存查找。
+        self._allow_re = self._compile(p for p, a in self._rules if a)
+        self._deny_re = self._compile(p for p, a in self._rules if not a)
+
+    @staticmethod
+    def _compile(patterns: "object") -> "re.Pattern[str] | None":
+        """把一组 glob 模式合并编译为单个不区分来源的正则（无模式返回 ``None``）。"""
+        parts = [fnmatch.translate(p.lower()) for p in patterns]
+        return re.compile("|".join(parts)) if parts else None
+
     # ------------------------------------------------------------------
     # 公共接口
     # ------------------------------------------------------------------
@@ -163,36 +177,36 @@ class SensitiveFileChecker:
         """
         # 规范化路径：归一化 .. 段（防止 ../ 绕过目录前缀模式）
         # 并统一小写（macOS APFS 大小写不敏感，防止 .ENV 绕过 .env）
-        normalized = PurePosixPath(path).as_posix()
-        # 用 os.path.normpath 解析纯词法的 .. 段（不访问文件系统）
-        normalized = os.path.normpath(normalized)
-        # 归一化后仍以 .. 开头 → 路径越过工程根，直接拒绝
-        if normalized.startswith(".."):
-            return True
-        lower = normalized.lower()
-
-        # 检查单个组件是否匹配模式
-        def _match(pattern: str, p: str) -> bool:
-            pattern_lower = pattern.lower()
-            # 先匹配全路径（小写）
-            if fnmatch.fnmatch(p, pattern_lower):
+        comps = path.split("/")
+        if "" in comps or "." in comps or ".." in comps:
+            # 慢路径：含空段/"."/".." 的路径需词法归一化（防 ../ 绕过目录前缀模式）
+            normalized = os.path.normpath(PurePosixPath(path).as_posix())
+            # 归一化后仍以 .. 开头 → 路径越过工程根，直接拒绝
+            if normalized.startswith(".."):
                 return True
-            # 再匹配每个路径组件（含自身，小写）
-            parts = PurePosixPath(p).parts
-            return any(fnmatch.fnmatch(part, pattern_lower) for part in parts)
+            lower = normalized.lower()
+            parts: tuple[str, ...] | list[str] = (
+                PurePosixPath(lower).parts if "/" in lower else (lower,)
+            )
+        else:
+            # 快路径：已是规范相对路径（绝大多数遍历条目），无需再解析
+            # 统一小写（macOS APFS 大小写不敏感，防止 .ENV 绕过 .env）
+            lower = path.lower()
+            parts = lower.split("/")
+
+        def _hit(rx: "re.Pattern[str] | None") -> bool:
+            """全路径或任一组件匹配合并后的模式即命中。"""
+            if rx is None:
+                return False
+            if rx.match(lower):
+                return True
+            return any(rx.match(part) for part in parts)
 
         # 第一轮：先检查例外模式。任一例外匹配 → 直接允许
-        for pattern, is_allow in self._rules:
-            if is_allow and _match(pattern, lower):
-                return False
-
-        # 第二轮：再检查拒绝模式。任一拒绝匹配 → 拒绝
-        for pattern, is_allow in self._rules:
-            if not is_allow and _match(pattern, lower):
-                return True
-
-        # 无匹配 → 允许
-        return False
+        if _hit(self._allow_re):
+            return False
+        # 第二轮：再检查拒绝模式。任一拒绝匹配 → 拒绝；无匹配 → 允许
+        return _hit(self._deny_re)
 
     # ------------------------------------------------------------------
     # 类方法

@@ -572,14 +572,14 @@ def _register_cat_finder_tools(
         sensitive_checker = get_checker()
 
         # 7. 创建 FileFinder（带路径前缀读授权）
-        from cat_mcp.fs.reader import ReadAccess, run_read_audited
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited_threaded
 
         finder = FileFinder(
             resolver, sensitive_checker, access=ReadAccess(subject, project_id)
         )
 
         # 8. 执行搜索；审计 success/denied/failure
-        return run_read_audited(
+        return await run_read_audited_threaded(
             action="find", subject=subject, project_id=project_id,
             workspace_id=workspace_id, path=path, base=base,
             fn=lambda: finder.find_files(
