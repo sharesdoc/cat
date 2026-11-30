@@ -24,6 +24,10 @@ FROM python:3.12-slim
 RUN groupadd --gid 1001 cat && \
     useradd --uid 1001 --gid cat --shell /sbin/nologin --no-create-home cat
 
+# cat_git_* 只读工具需要 git 可执行文件（slim 基础镜像不含）
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 # 创建数据目录（SQLite 状态库，默认 /var/lib/cat/state.db）
 RUN mkdir -p /var/lib/cat && chown cat:cat /var/lib/cat
 

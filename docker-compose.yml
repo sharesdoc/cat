@@ -14,6 +14,17 @@
 #        [server] public_url / [auth] issuer / [[projects]] root 为容器内路径
 #   2. 修改 Caddyfile 中的域名
 #   3. docker compose up -d
+#
+# 关于 internal 网络与 JWKS（已实测，见 doc/deploy-verification-20261130.md）：
+#   cat-mcp 校验令牌时需从 {issuer}/.well-known/jwks.json 拉取公钥，
+#   而 internal 网络（internal: true）禁止出网，指向公网 IdP 的 issuer 会导致
+#   所有令牌校验失败（fail-closed，请求被拒）。二选一：
+#   A. 本地/同机 IdP：把 IdP 容器加入 internal 网络，issuer 填
+#      http://<idp服务名>:<端口>（见本文件末尾的 idp 示例，需 JWKS 路径为
+#      /.well-known/jwks.json）；
+#   B. 使用公网 IdP：给 cat-mcp 额外接入 egress 网络（普通 bridge），
+#      并用宿主防火墙仅放行 IdP 域名的 443 出站——此时容器可出网，
+#      隔离强度低于方案 A，须自行评估。
 
 services:
   cat-mcp:
@@ -55,6 +66,9 @@ services:
       retries: 3
       start_period: 10s
 
+    # 限制进程数（防 fork 炸弹）；已实测 inspect 生效
+    pids_limit: 256
+
     deploy:
       resources:
         limits:
@@ -79,6 +93,14 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: "256M"
     networks:
       - internal
       - edge
@@ -93,3 +115,10 @@ networks:
 volumes:
   cat-data:
   caddy-data:
+
+# 方案 A 示例（本地 IdP，按需取消注释；issuer 写 http://idp:8000）：
+#
+#   idp:
+#     image: your-idp-image
+#     networks:
+#       - internal
