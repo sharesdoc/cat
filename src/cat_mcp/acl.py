@@ -35,6 +35,7 @@ ACTIONS: frozenset[str] = frozenset({
     "restore",
     "audit",
     "workspace",
+    "exec",  # 预定义构建测试执行（CAT-40）：独立动作，不由 read/write 隐含
 })
 
 

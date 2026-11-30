@@ -35,8 +35,21 @@ def env():
 
 
 @pytest.fixture()
-def slow_search(monkeypatch):
-    """把 TextSearcher.search 换成慢版本，并记录执行线程与当时的 subject。"""
+def gate():
+    """慢搜索的放行闸门：默认放行；需要“占住槽位”的用例先 ``gate.clear()``，断言完再 ``gate.set()``。
+
+    用事件闸门代替固定 ``sleep(SLOW)``：槽位被占住的时长由测试控制，
+    不受 CPU 负载下 MCP 握手耗时波动影响（原先握手 > SLOW 时槽位会提前释放，导致超限用例偶发失败）。
+    """
+    ev = threading.Event()
+    ev.set()
+    yield ev
+    ev.set()  # 兜底：无论断言是否失败都放行，避免残留线程拖死服务关闭
+
+
+@pytest.fixture()
+def slow_search(monkeypatch, gate):
+    """把 TextSearcher.search 换成可阻塞版本，并记录执行线程与当时的 subject。"""
     from cat_mcp.fs import searcher as smod
     from cat_mcp.projects import get_current_subject
 
@@ -45,7 +58,7 @@ def slow_search(monkeypatch):
 
     def slow(self, *a, **kw):
         seen.append((get_current_subject(), threading.get_ident()))
-        time.sleep(SLOW)
+        gate.wait(30)  # 由测试放行；30s 仅为防挂死的安全上限
         return orig(self, *a, **kw)
 
     monkeypatch.setattr(smod.TextSearcher, "search", slow)
@@ -73,18 +86,20 @@ def _wait_entered(seen, n, timeout=10.0):
     assert len(seen) >= n, f"仅 {len(seen)}/{n} 个慢搜索进入执行"
 
 
-def test_light_call_not_blocked_by_slow_searches(env, slow_search):
+def test_light_call_not_blocked_by_slow_searches(env, slow_search, gate):
     ws = env.open_ws("tok-alice", "p")
+    gate.clear()  # 6 个搜索全部卡在线程里，直到本用例放行
     ts, out = _run_searches(env, "alice", ws, 6)
     _wait_entered(slow_search, 6)
-    t0 = time.monotonic()
+    # 搜索仍被占住时轻量调用必须完成：若搜索阻塞了事件循环，此处会卡到 httpx 超时而失败。
+    # 以“搜索未放行时已返回”代替绝对耗时阈值，避免 CPU 负载下的误报。
     r = env.call("tok-bob", "cat_get_capabilities", {})
-    lat = time.monotonic() - t0
+    still_running = all(t.is_alive() for t in ts)
+    gate.set()
     for t in ts:
         t.join()
     assert r["ok"], r
-    # 若搜索阻塞事件循环，该调用至少要等 ~6*SLOW；放宽到明显小于单次慢搜索时长的 2 倍
-    assert lat < SLOW, f"light call latency {lat:.2f}s"
+    assert still_running, "轻量调用返回时慢搜索应仍在执行"
     assert all(o and o["ok"] for o in out), out
 
 
@@ -101,23 +116,28 @@ def test_subject_context_propagates_to_thread(env, slow_search):
     assert threading.get_ident() not in {tid for _, tid in slow_search}
 
 
-def test_concurrency_limit_rejects_not_queues_and_isolated(env, slow_search):
+def test_concurrency_limit_rejects_not_queues_and_isolated(env, slow_search, gate):
     ws_a = env.open_ws("tok-alice", "p")
     ws_b = env.open_ws("tok-bob", "p")
     limit = 8  # tests/_harness.py 中 max_concurrent_per_subject
+    gate.clear()  # 8 个槽位一直占住，直到下面的断言所需调用全部完成
     ts, out = _run_searches(env, "alice", ws_a, limit)
     _wait_entered(slow_search, limit)
-    t0 = time.monotonic()
+    # 槽位被占住期间：超限请求必须“立即拒绝而非排队”——能在搜索未放行时拿到 LIMIT_EXCEEDED 即证明未排队
+    # （排队则会等到放行才返回，且结果为成功）。不再断言绝对耗时，避免负载下握手变慢误报。
     extra = env.call("tok-alice", "cat_search_text",
                      {"workspace_id": ws_a, "query": "needle", "mode": "literal"})
-    rej_lat = time.monotonic() - t0
-    other = env.call("tok-bob", "cat_search_text",
-                     {"workspace_id": ws_b, "query": "needle", "mode": "literal"})
-    for t in ts:
+    # 另一主体不受 alice 配额影响：alice 8 槽占满期间 bob 的搜索应能进入执行（第 limit+1 个进入者）
+    ts_b, out_b = _run_searches(env, "bob", ws_b, 1)
+    _wait_entered(slow_search, limit + 1)
+    entered = len(slow_search)
+    gate.set()
+    for t in ts + ts_b:
         t.join()
+    other = out_b[0]
+    assert entered == limit + 1, f"bob 的搜索应在 alice 占满期间进入执行: {entered}"
     assert not extra["ok"] and extra["error"]["code"] == "LIMIT_EXCEEDED", extra
-    assert rej_lat < SLOW, "超限应立即拒绝而非排队"
-    assert other["ok"], other  # 另一主体不受 alice 配额影响
+    assert other["ok"], other
     assert all(o and o["ok"] for o in out)
     # 槽位已释放：再次搜索成功
     again = env.call("tok-alice", "cat_search_text",

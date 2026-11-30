@@ -21,6 +21,7 @@ class AccessScope(str, Enum):
     WRITE = "write"
     DELETE = "delete"
     DISCOVER = "discover"
+    EXEC = "exec"
     WORKSPACE = "workspace"
     AUDIT = "audit"
 

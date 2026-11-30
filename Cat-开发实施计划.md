@@ -129,8 +129,8 @@ CAT-01…40 是便于阅读的计划别名，标准档案文件名（17 位时�
 | CAT-36 | 完成核心读写端到端及安全验收 | P0 | B18 | CAT-06, CAT-13, CAT-14, CAT-15, CAT-16, CAT-20, CAT-21, CAT-22, CAT-23, CAT-24, CAT-25, CAT-26, CAT-27, CAT-28, CAT-34 | [Task-R-20261126012656468-P0-Rev.md](../doc/Task-R-20261126012656468-P0-Rev.md) |
 | CAT-37 | 完成大工程性能和资源限制基准 | P1 | B19 | CAT-13, CAT-14, CAT-16, CAT-28, CAT-36 | [Task-R-20261126012656469-P1-New.md](../doc/Task-R-20261126012656469-P1-New.md) |
 | CAT-38 | 完成公开发布文档与隐私检查 | P1 | B22 | CAT-01, CAT-02, CAT-35, CAT-36, CAT-37, CAT-29, CAT-30, CAT-31, CAT-32, CAT-33 | [Task-R-20261126012656470-P1-New.md](../doc/Task-R-20261126012656470-P1-New.md) |
-| CAT-39 | 扩展代码符号和定义引用导航 | P2 | B23 | CAT-12, CAT-14, CAT-16, CAT-36 | [Task-R-20261126012656471-P2-New.md](../doc/Task-R-20261126012656471-P2-New.md) |
-| CAT-40 | 扩展独立授权的预定义构建测试执行服务 | P2 | B23 | CAT-05, CAT-09, CAT-28, CAT-34, CAT-36 | [Task-R-20261126012656472-P2-New.md](../doc/Task-R-20261126012656472-P2-New.md) |
+| CAT-39 | 扩展代码符号和定义引用导航 | P2 | B23 | CAT-12, CAT-14, CAT-16, CAT-36 | [Task-R-20261126012656471-P2-Rev.md](../doc/Task-R-20261126012656471-P2-Rev.md) |
+| CAT-40 | 扩展独立授权的预定义构建测试执行服务 | P2 | B23 | CAT-05, CAT-09, CAT-28, CAT-34, CAT-36 | [Task-R-20261126012656472-P2-Rev.md](../doc/Task-R-20261126012656472-P2-Rev.md) |
 
 ## 6. 跨任务接口、额外门禁与依赖冲突处理
 

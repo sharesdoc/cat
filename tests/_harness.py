@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-ALL_SCOPES = ["read", "write", "delete", "audit", "discover", "restore", "workspace"]
+ALL_SCOPES = ["read", "write", "delete", "audit", "discover", "restore", "workspace", "exec"]
 
 
 class _FakeVerifier:
@@ -54,12 +54,19 @@ def _free_port() -> int:
 class Server:
     """后台线程中运行的 Cat 服务及同步调用封装。"""
 
-    def __init__(self, tmp_dir: str, projects: list[tuple[str, str, list[str]]] | None = None) -> None:
+    def __init__(
+        self,
+        tmp_dir: str,
+        projects: list[tuple[str, str, list[str]]] | None = None,
+        extensions: dict[str, Any] | None = None,
+        tasks: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> None:
         import uvicorn
 
         from cat_mcp import auth as auth_mod
         from cat_mcp.config import (
-            AppConfig, AuthConfig, LimitsConfig, ProjectEntry, SecurityConfig, ServerConfig,
+            AppConfig, AuthConfig, ExtensionsConfig, LimitsConfig, ProjectEntry,
+            SecurityConfig, ServerConfig,
         )
         from cat_mcp.server import create_app
         from cat_mcp.state import StateManager
@@ -79,8 +86,12 @@ class Server:
                 max_inline_write_bytes=262144,
             ),
             security=SecurityConfig(allow_recursive_delete=True),
+            extensions=ExtensionsConfig(**(extensions or {})),
             projects=[
-                ProjectEntry(id=pid, root=os.path.realpath(root), access=acc)
+                ProjectEntry(
+                    id=pid, root=os.path.realpath(root), access=acc,
+                    tasks=(tasks or {}).get(pid, []),
+                )
                 for pid, root, acc in (projects or [])
             ],
         )
@@ -163,6 +174,11 @@ class Server:
             pass
 
 
-def start_server(tmp_dir: str, projects: list[tuple[str, str, list[str]]] | None = None) -> Server:
-    """启动测试服务。"""
-    return Server(tmp_dir, projects)
+def start_server(
+    tmp_dir: str,
+    projects: list[tuple[str, str, list[str]]] | None = None,
+    extensions: dict[str, Any] | None = None,
+    tasks: dict[str, list[dict[str, Any]]] | None = None,
+) -> Server:
+    """启动测试服务（``extensions`` 为可选扩展开关，如 ``{"symbols": True}``）。"""
+    return Server(tmp_dir, projects, extensions, tasks)

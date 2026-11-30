@@ -19,8 +19,11 @@ classifiers = [
 ]
 
 dependencies = [
+    "chardet>=5.0",
     "mcp>=2.3.0rc1,<3.0.0",
+    "pathspec>=0.12",
     "pydantic>=2.0",
+    "pyjwt[crypto]>=2.8",
     "uvicorn>=0.31",
 ]
 

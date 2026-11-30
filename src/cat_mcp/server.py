@@ -565,6 +565,24 @@ def create_app(
 
     _register_cat_restore_tools(server, _workspace_mgr, manager)
 
+    # ------------------------------------------------------------------
+    # Symbol navigation (CAT-39) — optional extension, off by default
+    # ------------------------------------------------------------------
+    # 依据: CAT-39
+    if config.extensions.symbols:
+        from cat_mcp.fs.symbols import _register_cat_symbol_tools
+
+        _register_cat_symbol_tools(server, _workspace_mgr, manager)
+
+    # ------------------------------------------------------------------
+    # Predefined build/test task execution (CAT-40) — optional, off by default
+    # ------------------------------------------------------------------
+    # 依据: CAT-40
+    if config.extensions.exec:
+        from cat_mcp.exec_service import _register_cat_exec_tools
+
+        _register_cat_exec_tools(server, _workspace_mgr, manager, config)
+
     # Build the Streamable HTTP ASGI app
     app = server.streamable_http_app()
 

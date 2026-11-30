@@ -43,3 +43,38 @@ allow_shell = false
 follow_symlinks = false
 allow_recursive_delete = false
 deny_sensitive_files = true
+
+# 可选扩展（默认全部关闭；关闭时对应工具不注册，V1 行为不变）
+[extensions]
+# 代码符号导航：cat_list_symbols / cat_find_definition / cat_find_references
+# Python 用 ast（精确）；JS/TS/Java/Go 为启发式 best-effort；其它语言返回 UNSUPPORTED_LANGUAGE
+symbols = false
+
+# 预定义构建/测试执行服务（CAT-40）：true 时才注册 cat_run_task / cat_get_job / cat_cancel_job；
+# 另需调用者持有独立的 "exec" 动作授权（read/write 不隐含），任务本身在 [[projects.tasks]] 预定义。
+# 警告：任务以 Cat 服务自身的 UID 运行（root 启动则任务也是 root），无同 UID 进程/文件隔离；
+#       生产环境务必使用专用低权限用户或容器。启用时启动日志会输出 SECURITY 级 WARNING。
+# 网络与用户隔离不由本服务在进程级保证，依赖部署层（容器/网络命名空间/专用低权限用户）。
+exec = false
+# exec_path = "/usr/local/bin:/usr/bin:/bin"   # 任务进程唯一继承的 PATH（其余环境变量全部清空）
+# exec_max_total = 4               # 全服务同时运行任务数
+# exec_max_per_subject = 2         # 每主体同时运行任务数
+# exec_job_ttl_seconds = 3600      # 已结束任务记录保留秒数
+# exec_max_jobs_kept = 200
+
+# 任务示例（放在对应 [[projects]] 之后；tasks 无默认值，未声明即无任务可跑）：
+# [[projects.tasks]]
+# id = "test"                              # 调用方只能按 id 选任务，不能自带命令
+# argv = ["python", "-m", "pytest", "-q", "{k}"]   # 固定模板；永不经过 shell；不允许 bash/sh 等解释器
+# timeout_s = 600                          # 超时杀整个进程组
+# max_output_bytes = 1048576               # 日志上限，超出截断并标 truncated
+# network = false                          # 仅声明，不构成隔离保证
+# memory_mb = 2048                         # RLIMIT_AS（macOS 不强制）；另有 cpu_seconds/max_file_mb
+# max_processes = 0                        # RLIMIT_NPROC，默认 0 = 不限制（NPROC 按 UID 计数，设有限值会让 make/npm/git 等会 fork 的任务失败，仅在专用 UID 下启用）。按 UID 全局计数：同 UID 进程多的
+#                                          # 宿主机需调大，否则任务 fork 失败；macOS 语义与 Linux 不同，仅尽力而为
+# cwd = "."                                # 相对工程根
+#   [[projects.tasks.params]]              # 参数白名单：regex | enum | int | path；以 "-" 开头的值一律拒绝
+#   name = "k"
+#   type = "regex"
+#   pattern = "[A-Za-z0-9_]+"
+#   required = false

@@ -103,6 +103,11 @@ docker compose down
 
 后端不发布宿主机端口，仅在 `internal` 网络内由 Caddy 通过 `cat-mcp:8765` 访问。
 
+注意：`internal` 网络禁止出网，而 Cat 需访问 `{issuer}/.well-known/jwks.json` 校验令牌。
+issuer 指向公网 IdP 时令牌将全部校验失败（拒绝访问）。请把 IdP 放进 `internal` 网络并将
+issuer 写成 `http://<idp服务名>:<端口>`，或为 `cat-mcp` 额外接入出网网络并限制出站目的地
+（详见 `docker-compose.yml` 头部注释，实测记录见 `doc/deploy-verification-20261130.md`）。
+
 ---
 
 ## 配置
@@ -147,6 +152,10 @@ allow_shell = false
 follow_symlinks = false
 allow_recursive_delete = false
 deny_sensitive_files = true
+
+[extensions]                       # 可选扩展，默认全部关闭
+symbols = false                    # true 时才注册符号导航三工具
+exec = false                       # true 时才注册预定义任务执行三工具（需 exec 授权，见下）
 ```
 
 认证采用 OAuth2/JWT Bearer 令牌（由 `[auth].issuer` 签发方校验）；
@@ -191,6 +200,56 @@ deny_sensitive_files = true
 | `cat_list_changes` | 变更历史查询 |
 | `cat_diff_file` | 文件版本差异对比 |
 | `cat_query_audit` | 审计日志查询 |
+
+### 可选扩展：符号导航（默认关闭）
+
+仅当配置 `[extensions] symbols = true` 时注册；关闭时这三个工具不存在，V1 行为不变。
+纯标准库实现，无新增依赖、不启动语言服务进程。
+
+| 工具名 | 描述 |
+|--------|------|
+| `cat_list_symbols` | 列出单个文件的类/函数/方法/变量概要 |
+| `cat_find_definition` | 按名字（可用 `Class.method`）查找定义 |
+| `cat_find_references` | 按名字做词法引用查找（忽略注释与字符串，不区分同名不同符号） |
+
+- 语言：Python 用 `ast`/`tokenize`（精确）；JavaScript/TypeScript/Java/Go 为启发式扫描，**best-effort**，
+  可能漏报或误报；其它语言返回 `UNSUPPORTED_LANGUAGE`，不伪装支持。
+- 授权与安全：与 `cat_search_text` 一致——路径经安全解析与读授权，敏感文件与无权文件不读取、不出现在结果中，
+  不跟随符号链接；占用每主体并发槽位并写读审计（`symbols.list` / `symbols.definition` / `symbols.references`）。
+- 有界：最多扫描 2000 个文件、单文件 ≤ 1 MiB（JS/TS/Java/Go 文本单文件 ≤ 256 KiB，超限计入 `skipped_large`）、结果数与超时沿用 `max_search_results` / `max_search_seconds`，
+  超限时返回 `truncated_reason`（`timeout` / `max_results` / `max_files`）。注释/字符串屏蔽为线性时间的单遍扫描器（无正则回溯），并在单文件内部也周期性检查超时；
+  病态 Python 源码（超深嵌套/超大表达式）计入 `parse_errors` 并跳过，不影响其它文件。
+- 多硬链接文件（`st_nlink > 1`，可能是工程外文件的别名）一律拒绝读取，计入 `skipped_other`，不泄露内容。
+
+### 可选扩展：预定义构建/测试任务执行（默认关闭）
+
+仅当配置 `[extensions] exec = true` 时注册；关闭时下列工具不存在。**不提供任意 Shell**：
+管理员在配置里为工程预定义任务（`[[projects.tasks]]`：`id`、固定 `argv` 模板、`params` 白名单、`timeout_s`、
+`max_output_bytes`、`network` 声明、可选 rlimit），调用方只能按 `task_id` 选择并传入经校验的参数。
+
+| 工具名 | 描述 |
+|--------|------|
+| `cat_run_task` | 按 `task_id`（+ `params`）启动任务，返回 `job_id`；`project_id` 与 `workspace_id` 二选一 |
+| `cat_get_job` | 查询状态与合并日志，按字节偏移分页（`log_offset`/`limit`，续读用 `next_offset`） |
+| `cat_cancel_job` | 取消运行中的任务（杀整个进程组），已结束则为无操作 |
+
+- **独立授权**：需要 `exec` 动作（配置 `access` 或 grant 的 scopes 里显式给出）；`read`/`write` 不隐含，每次调用重验。
+  任务 `cwd` 与 `path` 类参数同样受 grant 的 `allowed_prefixes` 约束。无 `exec` 权者对“任务不存在”与“无权限”得到同一拒绝；对已授权者，“任务不存在”与“参数非法”也返回同一个 `INVALID_ARGUMENT`（统一消息，不可借此枚举任务 ID）。
+  授权被撤销后，job 创建者仍可 `cat_cancel_job` 取消自己**仍在运行**的 job（仅取消，不可再读日志；已结束的 job 一律拒绝）。
+- **注入防护**：`shell=False`；参数值只替换模板里的 `{name}` / `--flag={name}` 元素并作为独立 argv 元素传入；
+  `regex`（整串匹配）/`enum`/`int`/`path` 四种白名单类型，以 `-` 开头的值一律拒绝（`enum` 中管理员声明的取值除外）；
+  配置层拒绝 `bash`/`sh` 等解释器作为可执行文件，且可执行文件不可被参数化。
+- **环境与资源**：清空继承环境，仅 `PATH`（`exec_path`）/`HOME` 与 `TMPDIR`（任务专属临时目录，结束清理）/`LANG`；
+  `setrlimit` 设置 CPU、地址空间、进程数、文件大小、core（尽力而为，macOS 不强制 `RLIMIT_AS`，`RLIMIT_NPROC` 按 UID 全局计数）。`max_processes` 默认 **0**（不限制；仅在专用 UID 下才建议设有限值，否则会让会 fork 的任务失败）；因 NPROC 按 **UID** 合计，同 UID 进程较多的宿主机上会让任务 `fork` 失败，需调大；macOS 对 NPROC 的语义与 Linux 不同，仅尽力而为。
+- **生命周期**：超时/取消先 SIGTERM 再 SIGKILL 整个进程组并回收；输出保留前 `max_output_bytes` 字节，超出丢弃并标 `truncated`；
+  全局与每主体并发配额（`exec_max_total`/`exec_max_per_subject`）；job 仅创建者可查/取消；结束后按 `exec_job_ttl_seconds` 过期清理。
+  所有 job 的日志缓存总和有全局上限 256 MiB，超出时淘汰最旧的已结束 job；已自然结束的任务收到取消不会被改成 `cancelled`；
+  服务退出时清理任务专属临时目录。job 记录仅在内存，服务重启即丢失（运行中的任务进程随服务退出被杀）。
+- **审计**：`exec.start` / `exec.finish` / `exec.cancel`，拒绝记 `denied`；另记 `exec.get`、未知任务与参数校验失败（`failure`）；`exec.start` 只记任务 ID 与参数摘要（项数、长度、SHA-256 前 12 位），不记录参数明文与日志内容。
+- **同 UID 隔离警告（重要）**：任务以 Cat 服务**自身 UID** 运行（若服务以 root 运行则任务也是 root），任务可向服务进程发信号、读取同 UID 的工程外文件。启用 `exec = true` 时服务启动日志会输出 `SECURITY` 级 WARNING（root 时措辞更强）。生产环境必须使用专用低权限用户或容器。
+- **隔离如实声明**：网络隔离、UID 隔离、文件系统隔离**无法在进程级可靠实现**，本服务不据此隔离。`network = false`
+  仅是管理员声明；任务以 Cat 服务自身的 UID 运行。需要这些保证时必须依赖部署层隔离（容器、网络命名空间、专用低权限用户）。
+  `cat_run_task` / `cat_get_job` 的返回值带 `isolation` 字段，如实标注上述事实。
 
 ### 写入工具
 
@@ -242,7 +301,7 @@ claude mcp add --transport http cat https://cat.example.com/mcp \
 | 认证授权 | `UNAUTHORIZED` `FORBIDDEN` `TOKEN_EXPIRED` `INVALID_TOKEN` |
 | 工程/工作空间 | `PROJECT_NOT_FOUND` `WORKSPACE_NOT_FOUND` `WORKSPACE_EXPIRED` `CWD_CONFLICT` |
 | 文件与路径 | `FILE_NOT_FOUND` `FILE_ALREADY_EXISTS` `FILE_TOO_LARGE` `RESPONSE_TOO_LARGE` `PATH_OUT_OF_BOUNDS` `VERSION_CONFLICT` `INVALID_PATH` `UNSAFE_PATH` `IS_DIRECTORY` `NOT_DIRECTORY` |
-| 参数 | `INVALID_ARGUMENT` `MISSING_ARGUMENT` `UNSUPPORTED_ENCODING` |
+| 参数 | `INVALID_ARGUMENT` `MISSING_ARGUMENT` `UNSUPPORTED_ENCODING` `UNSUPPORTED_LANGUAGE` |
 | 操作 | `OPERATION_FAILED` `OPERATION_TIMEOUT` `CONCURRENT_MODIFICATION` `REQUEST_ID_CONFLICT` `SEARCH_TIMEOUT` `LIMIT_EXCEEDED` `CURSOR_EXPIRED` |
 | 上传 | `UPLOAD_NOT_FOUND` `UPLOAD_EXPIRED` `UPLOAD_INVALID_STATE` `CHUNK_HASH_MISMATCH` |
 | 服务端 | `INTERNAL_ERROR` `NOT_IMPLEMENTED` `SERVICE_UNAVAILABLE` |

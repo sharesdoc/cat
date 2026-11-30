@@ -94,6 +94,174 @@ class AuthConfig(BaseModel):
     allowed_origins: list[str] = Field(default_factory=list)
 
 
+# 依据: Task-R-20261126012656472-P2 (CAT-40)
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_PARAM_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+# argv 元素中的参数占位符：整个元素为 "{name}"，或 "--flag={name}" 形式
+_PLACEHOLDER_RE = re.compile(r"^(?:-{1,2}[A-Za-z0-9][A-Za-z0-9_-]*=)?\{([a-z][a-z0-9_]*)\}$")
+# 禁止作为任务可执行文件的 shell 解释器（管理员需要脚本时应使用脚本文件作为 argv[0]）
+_SHELL_NAMES = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash",
+    "cmd", "cmd.exe", "powershell", "pwsh", "env",
+})
+
+
+class TaskParam(BaseModel):
+    """预定义任务的单个可传参数及其校验规则（白名单）。
+
+    Attributes:
+        name: 参数名，对应 argv 模板中的 ``{name}`` 占位符。
+        type: ``regex``（整串匹配 ``pattern``）、``enum``（取值必须在
+            ``choices`` 内）、``int``（非负整数，可限 ``min``/``max``）、
+            ``path``（工程内相对路径，经安全路径解析并做 exec 授权）。
+        pattern: ``regex`` 类型的整串匹配正则。
+        choices: ``enum`` 类型的允许取值（由管理员声明，可含以 ``-`` 开头的取值）。
+        min: ``int`` 类型下限（>= 0）。
+        max: ``int`` 类型上限。
+        max_length: 值的最大长度（字符数）。
+        required: 是否必填；非必填且未传时对应 argv 元素被省略。
+        default: 非必填参数的默认值（同样经校验）。
+    """
+
+    name: str
+    type: str = "regex"
+    pattern: str | None = None
+    choices: list[str] = Field(default_factory=list)
+    min: int | None = None
+    max: int | None = None
+    max_length: int = 128
+    required: bool = True
+    default: str | None = None
+
+    @model_validator(mode="after")
+    def _check_param(self) -> "TaskParam":
+        """校验参数声明自身的一致性。"""
+        if not _PARAM_NAME_RE.match(self.name):
+            raise ValueError(f"invalid param name: {self.name!r}")
+        if self.type not in ("regex", "enum", "int", "path"):
+            raise ValueError(f"unknown param type: {self.type!r}")
+        if not 1 <= self.max_length <= 4096:
+            raise ValueError("param max_length must be 1-4096")
+        if self.type == "regex":
+            if not self.pattern:
+                raise ValueError("regex param requires pattern")
+            try:
+                re.compile(self.pattern)
+            except re.error as exc:
+                raise ValueError(f"invalid param pattern: {exc}") from exc
+        if self.type == "enum" and not self.choices:
+            raise ValueError("enum param requires choices")
+        if self.min is not None and self.min < 0:
+            raise ValueError("int param min must be >= 0")
+        return self
+
+
+class TaskEntry(BaseModel):
+    """管理员预定义的构建/测试任务（固定 argv 模板 + 受限参数）。
+
+    Attributes:
+        id: 任务 ID（调用方只能按 ID 选择任务，不能提供命令）。
+        argv: 固定 argv 模板；仅 ``{name}`` / ``--flag={name}`` 元素会被
+            校验后的参数值替换，其余元素原样传递；永远不经过 shell。
+        params: 参数校验规则。
+        cwd: 相对工程根的工作目录（默认工程根），经 SecurePathResolver 解析。
+        timeout_s: 墙钟超时秒数，超时杀整个进程组。
+        max_output_bytes: 日志保留上限，超出截断并标记 truncated。
+        network: 管理员声明任务是否需要网络。进程级无法可靠隔离网络，
+            该值不构成隔离保证（隔离依赖部署层：容器/网络命名空间）。
+        cpu_seconds: RLIMIT_CPU，缺省取 ``timeout_s``。
+        memory_mb: RLIMIT_AS（MiB，0 = 不设；macOS 上可能不生效）。
+        max_processes: RLIMIT_NPROC（默认 0 = 不限制；设有限值会让会 fork 的任务在同 UID 进程较多的主机上失败）。该限制按 **UID** 全局计数
+            （同 UID 所有进程合计），宿主机同 UID 进程多时需调大；macOS 的 NPROC 语义与
+            Linux 不同，仅尽力而为。
+        max_file_mb: RLIMIT_FSIZE（MiB，0 = 不设）。
+    """
+
+    id: str
+    argv: list[str]
+    params: list[TaskParam] = Field(default_factory=list)
+    cwd: str = "."
+    timeout_s: int = 300
+    max_output_bytes: int = 1048576
+    network: bool = False
+    cpu_seconds: int | None = None
+    memory_mb: int = 2048
+    max_processes: int = 0
+    max_file_mb: int = 256
+
+    @model_validator(mode="after")
+    def _check_task(self) -> "TaskEntry":
+        """校验任务 ID、argv 模板、占位符与参数的一一对应、数值范围。"""
+        if not _TASK_ID_RE.match(self.id):
+            raise ValueError(f"invalid task id: {self.id!r}")
+        if not self.argv or not all(isinstance(a, str) for a in self.argv):
+            raise ValueError("task argv must be a non-empty list of strings")
+        if not self.argv[0] or _PLACEHOLDER_RE.match(self.argv[0]):
+            raise ValueError("task argv[0] must be a fixed executable")
+        if os.path.basename(self.argv[0]).lower() in _SHELL_NAMES:
+            raise ValueError("shell interpreters are not allowed as task executable")
+        if any("\0" in a for a in self.argv):
+            raise ValueError("task argv must not contain NUL")
+        names = [p.name for p in self.params]
+        if len(set(names)) != len(names):
+            raise ValueError("duplicate param name in task")
+        used: set[str] = set()
+        for elem in self.argv[1:]:
+            m = _PLACEHOLDER_RE.match(elem)
+            if m:
+                if m.group(1) not in names:
+                    raise ValueError(f"placeholder {{{m.group(1)}}} has no param")
+                used.add(m.group(1))
+        if set(names) - used:
+            raise ValueError("every param must be used by an argv placeholder")
+        if not 1 <= self.timeout_s <= 86400:
+            raise ValueError("timeout_s must be 1-86400")
+        if not 1024 <= self.max_output_bytes <= 64 * 1024 * 1024:
+            raise ValueError("max_output_bytes must be 1024-67108864")
+        if self.cpu_seconds is not None and self.cpu_seconds < 1:
+            raise ValueError("cpu_seconds must be >= 1")
+        if min(self.memory_mb, self.max_processes, self.max_file_mb) < 0:
+            raise ValueError("resource limits must not be negative")
+        if self.cwd.startswith("/") or ".." in self.cwd.split("/"):
+            raise ValueError("task cwd must be a relative path inside the project")
+        return self
+
+
+class ExtensionsConfig(BaseModel):
+    """可选扩展开关与全局配额（默认全部关闭）。
+
+    Attributes:
+        symbols: 注册符号导航工具 ``cat_list_symbols`` / ``cat_find_definition`` /
+            ``cat_find_references``（CAT-39）；关闭时工具不存在。
+        exec: 是否启用预定义构建测试执行服务（CAT-40）。关闭时
+            ``cat_run_task`` / ``cat_get_job`` / ``cat_cancel_job`` 不注册。
+        exec_path: 任务进程的 PATH（环境变量白名单中唯一继承自配置的值）。
+        exec_max_total: 全服务同时运行任务数上限。
+        exec_max_per_subject: 每主体同时运行任务数上限。
+        exec_job_ttl_seconds: 已结束任务的保留秒数，过期清理。
+        exec_max_jobs_kept: 内存中保留的任务记录上限（超出按最旧已结束优先清理）。
+    """
+
+    symbols: bool = False
+    exec: bool = False
+    exec_path: str = "/usr/local/bin:/usr/bin:/bin"
+    exec_max_total: int = 4
+    exec_max_per_subject: int = 2
+    exec_job_ttl_seconds: int = 3600
+    exec_max_jobs_kept: int = 200
+
+    @field_validator(
+        "exec_max_total", "exec_max_per_subject",
+        "exec_job_ttl_seconds", "exec_max_jobs_kept",
+    )
+    @classmethod
+    def _check_positive(cls, v: int, info: Any) -> int:
+        """配额必须为正整数。"""
+        if v < 1:
+            raise ValueError(f"{info.field_name} must be >= 1, got {v}")
+        return v
+
+
 class ProjectEntry(BaseModel):
     """A single registered project.
 
@@ -101,11 +269,22 @@ class ProjectEntry(BaseModel):
         id: Unique project identifier (must be non-empty).
         root: Absolute path to the project root directory.
         access: List of allowed access scopes (defaults to ``["read"]``).
+        tasks: 管理员预定义的构建/测试任务（CAT-40，需 ``[extensions] exec = true``
+            且调用方持有独立的 ``exec`` 授权才可用）。
     """
 
     id: str = ""
     root: str = ""
     access: list[str] = ["read"]
+    tasks: list[TaskEntry] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_unique_task_ids(self) -> "ProjectEntry":
+        """同一工程内任务 ID 不得重复。"""
+        ids = [t.id for t in self.tasks]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate task id in project")
+        return self
 
     @field_validator("id")
     @classmethod
@@ -191,6 +370,7 @@ class AppConfig(BaseModel):
         projects: Registered project entries.
         limits: Operational limits.
         security: Security configuration flags.
+        extensions: Optional extension switches (default: all off).
     """
 
     server: ServerConfig = Field(default_factory=ServerConfig)
@@ -198,6 +378,7 @@ class AppConfig(BaseModel):
     projects: list[ProjectEntry] = Field(default_factory=list)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
+    extensions: ExtensionsConfig = Field(default_factory=ExtensionsConfig)
 
     @model_validator(mode="after")
     def _reject_anonymous_public(self) -> AppConfig:
@@ -298,6 +479,7 @@ def _apply_env_overrides(cfg: AppConfig) -> None:
         "auth": cfg.auth,
         "limits": cfg.limits,
         "security": cfg.security,
+        "extensions": cfg.extensions,
     }
 
     for env_key, raw in sorted(os.environ.items()):
@@ -401,6 +583,7 @@ def load_config(config_path: str | None = None) -> AppConfig:
     auth_kw = raw.get("auth", {})
     limits_kw = raw.get("limits", {})
     security_kw = raw.get("security", {})
+    extensions_kw = raw.get("extensions", {})
 
     projects_raw: list[dict[str, Any]] = raw.get("projects", [])
     if isinstance(projects_raw, dict):
@@ -412,6 +595,7 @@ def load_config(config_path: str | None = None) -> AppConfig:
         projects=[ProjectEntry(**p) for p in projects_raw],
         limits=LimitsConfig(**limits_kw),
         security=SecurityConfig(**security_kw),
+        extensions=ExtensionsConfig(**extensions_kw),
     )
 
     # --- Environment variable overrides ---
