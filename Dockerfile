@@ -1,7 +1,9 @@
-# Cat MCP Server — 公网部署安全容器
+# Cat MCP Server — 公网部署容器镜像
 #
-# 多阶段构建：build → run
-# run 阶段使用 distroless 镜像 + 专用非 root 用户
+# 多阶段构建：builder 构建并安装到独立前缀 → 运行阶段仅复制安装结果
+# 运行阶段基于 python:3.12-slim（非 distroless），以专用非 root 用户运行
+# 配置：TOML 文件（默认 /etc/cat/config.toml，参见 config.example.toml），
+#       监听地址取自配置项 [server].listen，代码不读取 CAT_* 环境变量
 # 依据: CAT-34
 
 # ---- Build stage ----
@@ -9,16 +11,11 @@ FROM python:3.12-slim AS builder
 
 WORKDIR /build
 
-# 安装构建依赖
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
-
-# 复制并安装项目（含依赖）
+# 复制项目并以非 editable 方式安装到 /install 前缀
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
 
-RUN pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir --prefix=/install .
 
 # ---- Run stage ----
 FROM python:3.12-slim
@@ -27,43 +24,26 @@ FROM python:3.12-slim
 RUN groupadd --gid 1001 cat && \
     useradd --uid 1001 --gid cat --shell /sbin/nologin --no-create-home cat
 
-# 安全：容器系统根只读
-RUN chmod 755 /
-
-# 创建数据目录（持久化存储）
+# 创建数据目录（SQLite 状态库，默认 /var/lib/cat/state.db）
 RUN mkdir -p /var/lib/cat && chown cat:cat /var/lib/cat
 
-WORKDIR /app
+# 仅复制已安装的包与入口脚本（无源码、无 editable 引用）
+COPY --from=builder /install /usr/local
 
-# 从 builder 阶段复制已安装的包
-COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
-COPY --from=builder /usr/local/bin /usr/local/bin
-
-# 复制项目文件
-COPY pyproject.toml README.md ./
-COPY src/ ./src/
-
-# 设置环境变量
 ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    CAT_CONFIG=/etc/cat/config.yaml \
-    CAT_DB=/var/lib/cat/state.db \
-    CAT_HOST=127.0.0.1 \
-    CAT_PORT=9100
+    PYTHONDONTWRITEBYTECODE=1
 
-# 健康检查
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:9100/health')" || exit 1
+# 健康检查：探测无鉴权的 /health（端口须与配置 [server].listen 一致，默认 8765）
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
 
-# 安全：drop capabilities, no-new-privileges
+# 安全加固（drop capabilities、no-new-privileges、只读根文件系统）
 # 在 docker-compose 或 k8s securityContext 中配置
 
-# 切换到非 root 用户
 USER cat:cat
 
-# 暴露端口（仅容器内监听）
-EXPOSE 9100
+# 仅声明端口；不要用 -p 发布到宿主机，由同一内部网络中的 Caddy 访问
+EXPOSE 8765
 
-# 默认启动命令
-ENTRYPOINT ["python3", "-m", "cat_mcp"]
-CMD ["--config", "/etc/cat/config.yaml"]
+ENTRYPOINT ["cat-mcp"]
+CMD ["--config", "/etc/cat/config.toml"]

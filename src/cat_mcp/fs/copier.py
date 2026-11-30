@@ -80,8 +80,10 @@ def _register_cat_copy_tools(
             path_base = "cwd"
         base = _resolve_base(path_base, workspace)
 
+        slot_acquired = False
         try:
             check_concurrency(subject)
+            slot_acquired = True
 
             if cwd_version is not None:
                 from cat_mcp.fs.lock import get_lock_manager
@@ -141,18 +143,20 @@ def _register_cat_copy_tools(
                 )
 
             # 目的已存在检查（no-replace）
+            dest_exists = False
             try:
                 with resolver.resolve(destination, base=base) as rp:
                     rp.stat(follow_symlinks=False)
+                dest_exists = True
+            except CatError as exc:
+                # FILE_NOT_FOUND 是预期的（目标不存在）
+                if exc.error_code != ErrorCode.FILE_NOT_FOUND:
+                    raise
+            if dest_exists:
                 raise CatError(
                     ErrorCode.FILE_ALREADY_EXISTS,
                     "Destination already exists",
                 )
-            except CatError as exc:
-                if exc.error_code not in (ErrorCode.FILE_ALREADY_EXISTS,):
-                    # FILE_NOT_FOUND 是预期的
-                    if exc.error_code != ErrorCode.FILE_NOT_FOUND:
-                        raise
 
             # 通过 AtomicWriter 写入目标
             from cat_mcp.fs.atomic import CommitStatus, get_atomic_writer
@@ -198,19 +202,22 @@ def _register_cat_copy_tools(
 
             return {"version": ctx.file_hash}
 
-        except Exception:
+        except Exception as exc:
+            # 操作记录由 AtomicWriter 创建；按 (request_id, subject, workspace) 查出真实 operation_id
             if request_id:
                 try:
-                    state.update_operation_status(request_id, "failed")
+                    _op = state.get_operation(request_id, subject, workspace_id)
+                    if _op and _op.get("status") == "prepared":
+                        state.update_operation_status(_op["id"], "failed")
                 except Exception:
                     logger.warning("Failed to update operation status")
             try:
-                from cat_mcp.fs.audit import get_audit_logger
+                from cat_mcp.fs.audit import audit_outcome_for, get_audit_logger
                 get_audit_logger().log(
                     subject=subject,
                     project_id=project_id,
                     action="write.copy",
-                    outcome="failure",
+                    outcome=audit_outcome_for(exc),
                     path=f"{source}→{destination}",
                     workspace_id=workspace_id,
                     correlation_id=request_id,
@@ -219,7 +226,8 @@ def _register_cat_copy_tools(
                 logger.warning("Failed to log audit failure for copy")
             raise
         finally:
-            get_quota_manager().release_concurrency(subject)
+            if slot_acquired:
+                get_quota_manager().release_concurrency(subject)
 
 
 # ---------------------------------------------------------------------------

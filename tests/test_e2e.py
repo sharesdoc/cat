@@ -29,11 +29,11 @@ from cat_mcp.fs.atomic import AtomicWriter, set_atomic_writer
 from cat_mcp.errors import CatError, ErrorCode
 from cat_mcp.workspace import WorkspaceManager
 
-# Setup ContextVars (auth bypass = set to None scopes)
-from cat_mcp.projects import set_current_subject, set_current_auth_scopes
-
-set_current_subject("test-user")
-set_current_auth_scopes(None)
+# ContextVars：改用 autouse fixture 按用例设置并还原，避免模块级副作用污染其它测试文件
+from cat_mcp.projects import (
+    _current_auth_scopes,
+    _current_subject,
+)
 
 TEST_SUBJECT = "test-user"
 TEST_PROJECT_ID = "e2e-test-project"
@@ -65,10 +65,21 @@ def _create_temp_project() -> str:
     return tmp
 
 
+@pytest.fixture(autouse=True)
+def _subject_context():
+    """每个用例开始时设置认证主体（auth 绕过），结束后还原，不污染其它测试。"""
+    t1 = _current_subject.set(TEST_SUBJECT)
+    t2 = _current_auth_scopes.set(None)
+    yield
+    _current_auth_scopes.reset(t2)
+    _current_subject.reset(t1)
+
+
 def _make_state() -> StateManager:
-    """Create a StateManager with temp DB."""
-    tmp_db = tempfile.mktemp(suffix=".db", prefix="cat-e2e-state-")
-    sm = StateManager(db_path=tmp_db)
+    """创建使用临时目录 DB 的 StateManager（mkdtemp 避免 mktemp 的竞态风险）。"""
+    tmp_dir = tempfile.mkdtemp(prefix="cat-e2e-state-")
+    sm = StateManager(db_path=os.path.join(tmp_dir, "state.db"))
+    sm._e2e_tmpdir = tmp_dir  # type: ignore[attr-defined]  # 供 _cleanup_state 清理
     return sm
 
 
@@ -80,6 +91,9 @@ def _cleanup_state(sm: StateManager, db_path: str | None = None) -> None:
         sm.close()
     except Exception:
         pass
+    tmp_dir = getattr(sm, "_e2e_tmpdir", None)
+    if tmp_dir:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     if db_path:
         for f in (db_path, db_path + "-wal", db_path + "-shm"):
             try:

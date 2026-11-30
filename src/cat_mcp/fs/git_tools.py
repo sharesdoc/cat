@@ -194,17 +194,19 @@ def _check_is_git_repo(cwd: str) -> str:
 def _is_sensitive_path(
     path: str,
     project_root: str,
+    access: Any = None,
 ) -> bool:
-    """检查路径是否属于敏感文件，保守拒绝模式。
+    """检查路径是否应对调用方隐藏（敏感文件或无读授权），保守拒绝模式。
 
     安全检查失败时默认返回 True（拒绝），而非放行。
 
     Args:
-        path: 相对路径。
-        project_root: 项目根目录。
+        path: 工程相对路径。
+        project_root: 项目根目录（保留参数，敏感检查只用相对路径）。
+        access: 可选读授权判定器（``ReadAccess``）；传入后无读授权的路径也返回 True。
 
     Returns:
-        True 如果路径属于敏感类别或安全检查不可用。
+        True 如果路径属于敏感类别、无读授权或安全检查不可用。
     """
     # macOS APFS 默认不区分大小写，统一转小写检查
     lower_path = path.lower()
@@ -221,8 +223,13 @@ def _is_sensitive_path(
     try:
         from cat_mcp.fs.sensitive import is_sensitive
 
-        full_path = os.path.join(project_root, path)
-        return is_sensitive(full_path)
+        # 只用工程相对路径判定：传绝对路径会让工程根目录名里的敏感词误杀全部条目
+        rel = path.lstrip("/")
+        if is_sensitive(rel):
+            return True
+        if access is not None and not access.allowed(rel or "."):
+            return True
+        return False
     except ImportError:
         # 缺少敏感模块时保守拒绝
         return True
@@ -261,6 +268,7 @@ def _get_git_status(
     project_root: str,
     *,
     include_untracked: bool = True,
+    access: Any = None,
 ) -> dict[str, Any]:
     """获取 Git 仓库的状态信息。
 
@@ -271,6 +279,7 @@ def _get_git_status(
         cwd: 工作目录（Git 仓库工作树根）。
         project_root: 项目根目录（用于路径安全检查）。
         include_untracked: 是否包含未跟踪文件。
+        access: 可选读授权判定器；传入后无读授权的条目不返回、不计数。
 
     Returns:
         包含状态信息的字典。
@@ -300,7 +309,7 @@ def _get_git_status(
         if not line:
             continue
 
-        entry = _parse_porcelain_v2_line(line, project_root)
+        entry = _parse_porcelain_v2_line(line, project_root, access)
         if entry is None:
             continue
 
@@ -392,6 +401,7 @@ def _get_branch_info(cwd: str) -> dict[str, Any]:
 def _parse_porcelain_v2_line(
     line: str,
     project_root: str,
+    access: Any = None,
 ) -> dict[str, Any] | None:
     """解析单行 ``git status --porcelain=v2`` 输出。
 
@@ -417,7 +427,7 @@ def _parse_porcelain_v2_line(
     # 未跟踪文件
     if prefix == "?":
         path = line[2:]
-        if _is_sensitive_path(path, project_root):
+        if _is_sensitive_path(path, project_root, access):
             return None
         return {
             "path": path,
@@ -445,7 +455,7 @@ def _parse_porcelain_v2_line(
         else:
             path = parts[7] if len(parts) > 7 else ""
 
-        if _is_sensitive_path(path, project_root):
+        if _is_sensitive_path(path, project_root, access):
             return None
 
         staged = xy[0] != "."
@@ -504,9 +514,9 @@ def _parse_porcelain_v2_line(
             path = parts[7] if len(parts) > 7 else ""
             orig_path = parts[8] if len(parts) > 8 else None
 
-        if _is_sensitive_path(path, project_root):
+        if _is_sensitive_path(path, project_root, access):
             return None
-        if orig_path and _is_sensitive_path(orig_path, project_root):
+        if orig_path and _is_sensitive_path(orig_path, project_root, access):
             return None
 
         staged = xy[0] != "."
@@ -587,6 +597,7 @@ def _get_git_diff(
     path_filter: str | None = None,
     context_lines: int = 3,
     max_size: int = 10 * 1024 * 1024,  # 10MB
+    access: Any = None,
 ) -> dict[str, Any]:
     """获取 Git 差异内容。
 
@@ -602,6 +613,8 @@ def _get_git_diff(
         path_filter: 可选的路径过滤参数（传给 ``git diff -- <path>``）。
         context_lines: 上下文行数。
         max_size: 差异输出最大字节数。
+        access: 可选读授权判定器；传入后无读授权的文件不出现在 files，
+            stats 也只按可见文件统计。
 
     Returns:
         包含差异信息的字典。
@@ -632,6 +645,9 @@ def _get_git_diff(
         args.extend(["-U", str(context_lines)])
 
     if path_filter:
+        # 授权：path_filter 必须可读；规范化后再交给 git
+        if access is not None:
+            path_filter = access.require_input(path_filter)
         args.extend(["--", path_filter])
 
     result = _run_git(args, cwd=resolved_cwd)
@@ -643,8 +659,16 @@ def _get_git_diff(
             f"差异输出超过最大限制 ({max_size} 字节)",
         )
 
-    files = _parse_diff_output(raw_output, project_root)
-    stats = _get_diff_stat(resolved_cwd, target, path_filter)
+    files = _parse_diff_output(raw_output, project_root, access)
+    if access is not None:
+        # numstat 会把无权文件也算进总数；有读授权过滤时改按可见文件汇总
+        stats = {
+            "files_changed": len(files),
+            "insertions": sum(f.get("lines_added", 0) for f in files),
+            "deletions": sum(f.get("lines_deleted", 0) for f in files),
+        }
+    else:
+        stats = _get_diff_stat(resolved_cwd, target, path_filter)
 
     return {
         "files": files,
@@ -656,6 +680,7 @@ def _get_git_diff(
 def _parse_diff_output(
     output: str,
     project_root: str,
+    access: Any = None,
 ) -> list[dict[str, Any]]:
     """解析 ``git diff`` 输出为结构化的逐文件差异列表。
 
@@ -687,7 +712,7 @@ def _parse_diff_output(
                     current_lines = []
                 current_file["hunks"] = current_hunks
                 file_path = current_file.get("path", "")
-                if not _is_sensitive_path(file_path, project_root):
+                if not _is_sensitive_path(file_path, project_root, access):
                     files.append(current_file)
                 current_lines = []
                 current_hunks = []
@@ -814,7 +839,7 @@ def _parse_diff_output(
             current_hunks.append(current_hunk)
         current_file["hunks"] = current_hunks
         file_path = current_file.get("path", "")
-        if not _is_sensitive_path(file_path, project_root):
+        if not _is_sensitive_path(file_path, project_root, access):
             files.append(current_file)
 
     return files
@@ -942,10 +967,18 @@ def _register_cat_git_tools(
         if not project_root:
             raise CatError(ErrorCode.INTERNAL_ERROR, "项目根目录未配置")
 
-        return _get_git_status(
-            cwd=project_root,
-            project_root=project_root,
-            include_untracked=include_untracked,
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited
+
+        # 条目级读授权过滤；审计 success/denied/failure
+        return run_read_audited(
+            action="git.status", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=".", base=".",
+            fn=lambda: _get_git_status(
+                cwd=project_root,
+                project_root=project_root,
+                include_untracked=include_untracked,
+                access=ReadAccess(subject, project_id),
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -984,10 +1017,18 @@ def _register_cat_git_tools(
         if not project_root:
             raise CatError(ErrorCode.INTERNAL_ERROR, "项目根目录未配置")
 
-        return _get_git_diff(
-            cwd=project_root,
-            project_root=project_root,
-            target=target,
-            path_filter=path_filter,
-            context_lines=context_lines,
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited
+
+        # 文件级读授权过滤；审计 success/denied/failure（路径为规范化的 path_filter）
+        return run_read_audited(
+            action="git.diff", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=path_filter or ".", base=".",
+            fn=lambda: _get_git_diff(
+                cwd=project_root,
+                project_root=project_root,
+                target=target,
+                path_filter=path_filter,
+                context_lines=context_lines,
+                access=ReadAccess(subject, project_id),
+            ),
         )

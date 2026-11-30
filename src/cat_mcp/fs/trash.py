@@ -29,6 +29,7 @@ import os
 import secrets
 import stat as stat_module
 import time
+import uuid
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -128,9 +129,13 @@ def _register_cat_trash_tools(
             path_base = "cwd"
         base = _resolve_base(path_base, workspace)
 
-        # 并发配额 inside try-finally
+        # 并发配额：仅在成功获取后才在 finally 中释放，避免超限时误放他人槽位
+        slot_acquired = False
+        op: dict[str, Any] | None = None
+        op_is_new = False
         try:
             check_concurrency(subject)
+            slot_acquired = True
 
             if cwd_version is not None:
                 from cat_mcp.fs.lock import get_lock_manager
@@ -162,7 +167,7 @@ def _register_cat_trash_tools(
             from cat_mcp.acl import get_access_checker
 
             access_checker = get_access_checker()
-            if not access_checker.check(subject, project_id, resolved_path, "write"):
+            if not access_checker.check(subject, project_id, resolved_path, "delete"):
                 raise CatError(ErrorCode.FORBIDDEN, "Not authorized")
 
             # 目录非空 + 非递归保护
@@ -172,8 +177,18 @@ def _register_cat_trash_tools(
                 if stat_module.S_ISDIR(st.st_mode) and not recursive:
                     # 检查目录是否为空
                     with resolver.resolve(resolved_path) as rp:
+                        # rp.dir_fd 是父目录 fd，需先用 fd 打开目标目录再列举
                         try:
-                            entries = os.listdir(".", dir_fd=rp.dir_fd)
+                            dfd = os.open(
+                                rp.name,
+                                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                | os.O_CLOEXEC,
+                                dir_fd=rp.dir_fd,
+                            )
+                            try:
+                                entries = os.listdir(dfd)
+                            finally:
+                                os.close(dfd)
                         except OSError:
                             entries = []
                     if entries:
@@ -195,7 +210,14 @@ def _register_cat_trash_tools(
                         resolved_path.encode("utf-8"),
                     ).hexdigest(),
                 )
+                op_is_new = is_new
                 if not is_new:
+                    # 仅 committed 的重放才算成功；prepared/in_doubt 说明上次未完成，不得当成功
+                    if op.get("status") != "committed":
+                        raise CatError(
+                            ErrorCode.OPERATION_FAILED,
+                            "Previous request with this request_id is not completed",
+                        )
                     return {"trash_path": ""}
 
             # 执行移动到回收区
@@ -204,6 +226,7 @@ def _register_cat_trash_tools(
                 project_root=project_root,
                 target=resolved_path,
                 recursive=recursive,
+                subject=subject,
             )
 
             # 更新操作状态
@@ -231,21 +254,21 @@ def _register_cat_trash_tools(
             )
 
             return {"trash_path": trash_rel}
-        except CatError:
-            # 更新操作状态为 failed
-            if request_id:
+        except Exception as exc:
+            # 更新操作状态为 failed（仅本次新建的记录；重放命中的旧记录不改动）
+            if request_id and op is not None and op_is_new:
                 try:
-                    state.update_operation_status(op.get("id", request_id), "failed")
+                    state.update_operation_status(op.get("id", ""), "failed")
                 except Exception:
                     logger.warning("Failed to update operation status on failure")
             try:
-                from cat_mcp.fs.audit import get_audit_logger
+                from cat_mcp.fs.audit import audit_outcome_for, get_audit_logger
 
                 get_audit_logger().log(
                     subject=subject,
                     project_id=project_id,
                     action="write.trash",
-                    outcome="failure",
+                    outcome=audit_outcome_for(exc),
                     path=path,
                     workspace_id=workspace_id,
                     correlation_id=request_id,
@@ -254,7 +277,8 @@ def _register_cat_trash_tools(
                 logger.warning("Failed to log audit failure for trash")
             raise
         finally:
-            get_quota_manager().release_concurrency(subject)
+            if slot_acquired:
+                get_quota_manager().release_concurrency(subject)
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +291,7 @@ def _trash_path(
     project_root: str,
     target: str,
     recursive: bool,
+    subject: str = "",
 ) -> str:
     """将文件/目录原子移动到回收区。
 
@@ -283,6 +308,7 @@ def _trash_path(
         project_root: 工程根绝对路径。
         target: 要删除的目标相对路径。
         recursive: 递归标志（当前仅用于检查，实际 os.rename 中原样移动）。
+        subject: 删除者主体，写入回收区元数据供恢复时校验归属。
 
     Returns:
         回收区中的相对路径。
@@ -294,7 +320,8 @@ def _trash_path(
     # 生成回收区唯一文件名
     ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S%f")[:17]
     path_hash = hashlib.md5(target.encode("utf-8")).hexdigest()[:12]
-    safe_name = f"{path_hash}.{ts}"
+    # 同毫秒同路径也不冲突：追加 uuid 唯一后缀
+    safe_name = f"{path_hash}.{ts}.{uuid.uuid4().hex[:12]}"
 
     # 获取锁
     from cat_mcp.fs.lock import get_lock_manager
@@ -358,6 +385,23 @@ def _trash_path(
                         "Failed to move file to trash",
                     )
 
+                # 写归属元数据（.cat_trash/.meta/<safe_name>.json）；
+                # 失败则回滚移动，避免产生无主条目
+                try:
+                    _write_trash_meta(trash_root, safe_name, subject, target)
+                except OSError:
+                    try:
+                        os.rename(
+                            safe_name, dir_name,
+                            src_dir_fd=trash_fd, dst_dir_fd=rp.dir_fd,
+                        )
+                    except OSError:
+                        pass
+                    raise CatError(
+                        ErrorCode.OPERATION_FAILED,
+                        "Failed to record trash metadata",
+                    )
+
                 # fsync 源父目录和回收区目录
                 try:
                     os.fsync(rp.dir_fd)
@@ -370,6 +414,30 @@ def _trash_path(
         return f"{_TRASH_DIR_NAME}/{safe_name}"
     finally:
         lock_mgr.release_write_lock(lock_ctx.lock_id)
+
+
+def _write_trash_meta(
+    trash_root: str, entry_name: str, subject: str, source_path: str,
+) -> None:
+    """写回收条目元数据（归属 subject、原路径、时间）。
+
+    Raises:
+        OSError: 元数据写入失败时。
+    """
+    import json
+
+    meta_dir = os.path.join(trash_root, ".meta")
+    os.makedirs(meta_dir, mode=0o755, exist_ok=True)
+    meta_path = os.path.join(meta_dir, entry_name + ".json")
+    with open(meta_path, "x", encoding="utf-8") as f:
+        json.dump(
+            {
+                "subject": subject,
+                "source_path": source_path,
+                "trashed_at": datetime.datetime.now().isoformat(),
+            },
+            f,
+        )
 
 
 def _resolve_base(path_base: str | None, workspace: dict[str, Any]) -> str:

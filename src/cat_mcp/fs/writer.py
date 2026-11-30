@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from cat_mcp.errors import CatError, ErrorCode
@@ -125,149 +126,205 @@ def _register_cat_write_tools(
                 "Project root path not configured",
             )
 
-        # 4. 校验 content 大小（在 encode 前检查字符串大小）
-        from cat_mcp.fs.quota import get_quota_manager, check_response_size, check_concurrency
-
-        check_response_size(content)
-
-        # 5. 校验 mode 参数
-        if mode not in ("create", "replace"):
-            raise CatError(
-                ErrorCode.INVALID_ARGUMENT,
-                f"mode must be 'create' or 'replace', got {mode!r}",
-            )
-
-        # 5a. replace 模式必须传 expected_version
-        if mode == "replace" and expected_version is None:
-            raise CatError(
-                ErrorCode.INVALID_ARGUMENT,
-                "expected_version is required when mode='replace'",
-            )
-
-        # 6. 编码 content 为 UTF-8 bytes（safe-encode 避免 surrogate 崩溃）
         try:
-            content_bytes = content.encode("utf-8")
-        except UnicodeEncodeError:
-            raise CatError(
-                ErrorCode.UNSUPPORTED_ENCODING,
-                "Content contains invalid surrogate characters",
-            )
+            # 4. 校验 content 大小（在 encode 前检查字符串大小）
+            from cat_mcp.fs.quota import get_quota_manager, check_response_size, check_concurrency
 
-        # 7. 确定 path_base（默认 CWD）
-        if path_base is None:
-            path_base = "cwd"
-        base = _resolve_base(path_base, workspace)
+            check_response_size(content)
 
-        # 创建 SecurePathResolver
-        from cat_mcp.fs.paths import SecurePathResolver
+            # 5. 校验 mode 参数
+            if mode not in ("create", "replace"):
+                raise CatError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    f"mode must be 'create' or 'replace', got {mode!r}",
+                )
 
-        resolver = SecurePathResolver(project_root)
+            # 5a. replace 模式必须传 expected_version
+            if mode == "replace" and expected_version is None:
+                raise CatError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    "expected_version is required when mode='replace'",
+                )
 
-        # 7. 单次安全解析路径，并在同一 resolve 块内完成 create 模式检查
-        with resolver.resolve(path, base=base) as rp:
-            resolved_path = rp.resolved_path
-
-            # create 模式：检查目标是否已存在（复用本次 resolve，避免二次 resolve）
-            if mode == "create":
-                try:
-                    rp.stat(follow_symlinks=False)
-                    # stat 无异常 → 文件/目录已存在
-                    raise CatError(
-                        ErrorCode.FILE_ALREADY_EXISTS,
-                        f"File already exists: {path}",
-                    )
-                except CatError as exc:
-                    if exc.error_code == ErrorCode.FILE_NOT_FOUND:
-                        pass  # 不存在，可以创建
-                    elif exc.error_code in (
-                        ErrorCode.FILE_ALREADY_EXISTS,
-                        ErrorCode.IS_DIRECTORY,
-                    ):
-                        raise
-                    else:
-                        # 其他错误（越界、不安全路径等）正常传播
-                        raise
-
-        # 8. 敏感文件检查
-        from cat_mcp.fs.sensitive import get_checker as get_sensitive_checker
-
-        if get_sensitive_checker().is_sensitive(resolved_path):
-            raise CatError(
-                ErrorCode.FORBIDDEN,
-                "Access to sensitive file is denied",
-            )
-
-        # 9. ACL 授权校验
-        from cat_mcp.acl import get_access_checker
-
-        access_checker = get_access_checker()
-        if not access_checker.check(subject, project_id, resolved_path, "write"):
-            raise CatError(
-                ErrorCode.FORBIDDEN,
-                "Not authorized to write to this file",
-            )
-
-        # 10. 可选的 CWD 版本校验
-        if cwd_version is not None:
-            from cat_mcp.fs.lock import get_lock_manager
-
-            lock_mgr = get_lock_manager()
-            lock_mgr.check_cwd_version(workspace, cwd_version)
-
-        # 11. 获取 AtomicWriter 并执行原子写入（prepare 内已获取锁+版本校验）
-        from cat_mcp.fs.atomic import CommitStatus, get_atomic_writer
-
-        atomic_writer = get_atomic_writer(project_root)
-
-        # 并发槽位获取
-        check_concurrency(subject)
-
-        # 原子写入块
-        try:
-            ctx = atomic_writer.prepare_write(
-                file_path=path,
-                content=content_bytes,
-                workspace=workspace,
-                request_id=request_id,
-                subject=subject,
-                expected_version=expected_version if mode == "replace" else None,
-            )
-
-            # 幂等命中：status 不是 PREPARED 说明是已有操作的重复请求
-            # 此时临时文件和锁已在 prepare_write 内部清理，跳过 commit/abort
-            if ctx.status == CommitStatus.PREPARED:
-                try:
-                    atomic_writer.commit_write(ctx)
-                except Exception:
-                    atomic_writer.abort_write(ctx)
-                    raise
-
-            # 12. 审计日志（使用工程相对路径，不泄露绝对路径）
-            from cat_mcp.fs.audit import get_audit_logger
-
+            # 6. 编码 content 为 UTF-8 bytes（safe-encode 避免 surrogate 崩溃）
             try:
-                audit = get_audit_logger()
-                audit.log(
+                content_bytes = content.encode("utf-8")
+            except UnicodeEncodeError:
+                raise CatError(
+                    ErrorCode.UNSUPPORTED_ENCODING,
+                    "Content contains invalid surrogate characters",
+                )
+
+            # 7. 确定 path_base（默认 CWD）
+            if path_base is None:
+                path_base = "cwd"
+            base = _resolve_base(path_base, workspace)
+
+            # 6a. 幂等重放检测：同主体、同路径、同内容摘要且已提交的 request_id，
+            #     直接返回原结果（否则 create 会因文件已存在、replace 会因版本已变而误报）。
+            replay_op: dict[str, Any] | None = None
+            prev: dict[str, Any] | None = None
+            replay_digest = ""
+            if request_id:
+                import hashlib
+
+                # 作用域限定为（当前主体, 当前工程）：他人的同名 request_id 查不到，
+                # 视为新请求。只有 committed 才算可重放；failed/aborted 的记录不重放，
+                # 交给 prepare_write 新建操作记录并真正写入。
+                prev = state.get_operation(request_id, subject, workspace_id)
+                replay_digest = hashlib.sha256(content_bytes).hexdigest()
+
+            # 创建 SecurePathResolver
+            from cat_mcp.fs.paths import SecurePathResolver
+
+            resolver = SecurePathResolver(project_root)
+
+            # 7. 单次安全解析路径，并在同一 resolve 块内完成 create 模式检查
+            with resolver.resolve(path, base=base) as rp:
+                resolved_path = rp.resolved_path
+
+                # 重放判定（路径用 resolved_path 比较，与 prepare_write 记录一致）
+                if (
+                    prev is not None
+                    and prev.get("status") == "committed"
+                    and prev.get("path") == resolved_path
+                    and prev.get("input_digest") == replay_digest
+                ):
+                    replay_op = prev
+
+                # 先做敏感检查：避免对 .git 等敏感路径经 FILE_ALREADY_EXISTS 泄露存在性
+                from cat_mcp.fs.sensitive import get_checker as _early_checker
+
+                if _early_checker().is_sensitive(resolved_path):
+                    raise CatError(
+                        ErrorCode.FORBIDDEN,
+                        "Access to sensitive file is denied",
+                    )
+                # create 模式：检查目标是否已存在（复用本次 resolve，避免二次 resolve）
+                if mode == "create" and replay_op is None:
+                    try:
+                        rp.stat(follow_symlinks=False)
+                        # stat 无异常 → 文件/目录已存在
+                        raise CatError(
+                            ErrorCode.FILE_ALREADY_EXISTS,
+                            f"File already exists: {path}",
+                        )
+                    except CatError as exc:
+                        if exc.error_code == ErrorCode.FILE_NOT_FOUND:
+                            pass  # 不存在，可以创建
+                        elif exc.error_code in (
+                            ErrorCode.FILE_ALREADY_EXISTS,
+                            ErrorCode.IS_DIRECTORY,
+                        ):
+                            raise
+                        else:
+                            # 其他错误（越界、不安全路径等）正常传播
+                            raise
+
+            # 8. 敏感文件检查
+            from cat_mcp.fs.sensitive import get_checker as get_sensitive_checker
+
+            if get_sensitive_checker().is_sensitive(resolved_path):
+                raise CatError(
+                    ErrorCode.FORBIDDEN,
+                    "Access to sensitive file is denied",
+                )
+
+            # 9. ACL 授权校验
+            from cat_mcp.acl import get_access_checker
+
+            access_checker = get_access_checker()
+            if not access_checker.check(subject, project_id, resolved_path, "write"):
+                raise CatError(
+                    ErrorCode.FORBIDDEN,
+                    "Not authorized to write to this file",
+                )
+
+            # 9a. 幂等重放：授权通过后返回原提交结果，不再写盘
+            if replay_op is not None:
+                return {
+                    "version": replay_op.get("input_digest", ""),
+                    "operation_id": replay_op.get("id", ""),
+                }
+
+            # 10. 可选的 CWD 版本校验
+            if cwd_version is not None:
+                from cat_mcp.fs.lock import get_lock_manager
+
+                lock_mgr = get_lock_manager()
+                lock_mgr.check_cwd_version(workspace, cwd_version)
+
+            # 11. 获取 AtomicWriter 并执行原子写入（prepare 内已获取锁+版本校验）
+            from cat_mcp.fs.atomic import CommitStatus, get_atomic_writer
+
+            atomic_writer = get_atomic_writer(project_root)
+
+            # 并发槽位获取
+            check_concurrency(subject)
+
+            # 原子写入块
+            try:
+                ctx = atomic_writer.prepare_write(
+                    file_path=resolved_path,
+                    content=content_bytes,
+                    workspace=workspace,
+                    request_id=request_id,
+                    subject=subject,
+                    expected_version=expected_version if mode == "replace" else None,
+                )
+
+                # 幂等命中：status 不是 PREPARED 说明是已有操作的重复请求
+                # 此时临时文件和锁已在 prepare_write 内部清理，跳过 commit/abort
+                if ctx.status == CommitStatus.PREPARED:
+                    try:
+                        atomic_writer.commit_write(ctx)
+                    except Exception:
+                        atomic_writer.abort_write(ctx)
+                        raise
+
+                # 12. 审计日志（使用工程相对路径，不泄露绝对路径）
+                from cat_mcp.fs.audit import get_audit_logger
+
+                try:
+                    audit = get_audit_logger()
+                    audit.log(
+                        subject=subject,
+                        project_id=project_id,
+                        action=f"write.{mode}",
+                        outcome="success",
+                        path=resolved_path,  # 工程相对路径（已含 cwd 解析）
+                        workspace_id=workspace_id,
+                        bytes=len(content_bytes),
+                        correlation_id=request_id,
+                    )
+                except Exception:
+                    logger.warning("Failed to log audit event for write.%s", mode)
+
+                # 13. 返回结果
+                return {
+                    "version": ctx.file_hash,
+                    "operation_id": ctx.operation_id,
+                }
+            finally:
+                # 14. 释放并发配额
+                get_quota_manager().release_concurrency(subject)
+        except Exception as exc:
+            # 失败/拒绝路径统一记审计（denied=鉴权/敏感/越界；failure=其它），不记内容
+            try:
+                from cat_mcp.fs.audit import audit_outcome_for, get_audit_logger
+
+                get_audit_logger().log(
                     subject=subject,
                     project_id=project_id,
                     action=f"write.{mode}",
-                    outcome="success",
-                    path=path,  # 工程相对路径
+                    outcome=audit_outcome_for(exc),
+                    path="" if os.path.isabs(path) else path,
                     workspace_id=workspace_id,
-                    bytes=len(content_bytes),
                     correlation_id=request_id,
                 )
             except Exception:
-                logger.warning("Failed to log audit event for write.%s", mode)
-
-            # 13. 返回结果
-            return {
-                "version": ctx.file_hash,
-                "operation_id": ctx.operation_id,
-            }
-        finally:
-            # 14. 释放并发配额
-            get_quota_manager().release_concurrency(subject)
+                logger.warning("Failed to log audit failure for write.%s", mode)
+            raise
 
 
 # ---------------------------------------------------------------------------

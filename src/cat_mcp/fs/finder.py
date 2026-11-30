@@ -218,15 +218,19 @@ class FileFinder:
     Args:
         resolver: 已初始化的 :class:`SecurePathResolver`。
         sensitive_checker: 已初始化的 :class:`SensitiveFileChecker`。
+        access: 可选读授权判定器（路径前缀授权）。传入后起始目录必须可读，
+            且只返回主体有读授权的条目（无权条目不返回、不计入分页）。
     """
 
     def __init__(
         self,
         resolver: SecurePathResolver,
         sensitive_checker: SensitiveFileChecker,
+        access: Any = None,
     ) -> None:
         self._resolver = resolver
         self._sensitive_checker = sensitive_checker
+        self._access = access
 
     # ------------------------------------------------------------------
     # 公共接口
@@ -277,8 +281,14 @@ class FileFinder:
         # 2. 解析 glob 模式
         dir_prefix, filename_pattern, recursive = _parse_glob_pattern(glob)
 
-        # 3. 安全解析目标路径
+        # 3. 授权：resolve 之前先按规范化输入路径校验，防存在性探测
+        if self._access is not None:
+            self._access.require_input(path, path_base)
+
+        # 3a. 安全解析目标路径
         with self._resolver.resolve(path, base=path_base) as resolved:
+            if self._access is not None:
+                self._access.require(resolved.resolved_path)
             st = resolved.stat()
 
             if not stat_module.S_ISDIR(st.st_mode):
@@ -407,7 +417,11 @@ class FileFinder:
                 entry_type = "dir" if is_dir_entry else "file"
 
                 # 7. 检查文件名是否匹配 glob 模式
-                if fnmatch.fnmatch(name, filename_pattern):
+                #    读授权：无权条目不返回（目录仍递归，更深处可能有授权前缀）
+                if (
+                    (self._access is None or self._access.allowed(rel_path))
+                    and fnmatch.fnmatch(name, filename_pattern)
+                ):
                     # 如果 dir_prefix 不为 None，检查路径是否匹配
                     if dir_prefix is None or self._path_matches_prefix(rel_path, dir_prefix):
                         de = FindEntry(
@@ -557,16 +571,24 @@ def _register_cat_finder_tools(
         # 6. 获取 SensitiveFileChecker
         sensitive_checker = get_checker()
 
-        # 7. 创建 FileFinder
-        finder = FileFinder(resolver, sensitive_checker)
+        # 7. 创建 FileFinder（带路径前缀读授权）
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited
 
-        # 8. 执行搜索
-        return finder.find_files(
-            path=path,
-            path_base=base,
-            glob=glob,
-            cursor=cursor,
-            limit=limit or 50,
+        finder = FileFinder(
+            resolver, sensitive_checker, access=ReadAccess(subject, project_id)
+        )
+
+        # 8. 执行搜索；审计 success/denied/failure
+        return run_read_audited(
+            action="find", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=path, base=base,
+            fn=lambda: finder.find_files(
+                path=path,
+                path_base=base,
+                glob=glob,
+                cursor=cursor,
+                limit=limit or 50,
+            ),
         )
 
 

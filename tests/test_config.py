@@ -399,15 +399,15 @@ require_auth = false
         finally:
             os.environ.pop(key, None)
 
-    def test_irrelevant_env_ignored(self, valid_toml_path: Path) -> None:
+    def test_irrelevant_env_ignored(
+        self, valid_toml_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Env vars without the CAT prefix are ignored."""
-        os.environ["HOME"] = "/should/not/affect/config"
-        os.environ["PATH"] = "/should/not/affect/config"
-        try:
-            cfg = load_config(str(valid_toml_path))
-            assert cfg.server.listen == "127.0.0.1:8765"
-        finally:
-            pass  # HOME and PATH are real vars; don't pop them
+        # monkeypatch 在用例结束后还原 HOME/PATH，避免污染后续用例（如需调用 git 的测试）
+        monkeypatch.setenv("HOME", "/should/not/affect/config")
+        monkeypatch.setenv("PATH", "/should/not/affect/config")
+        cfg = load_config(str(valid_toml_path))
+        assert cfg.server.listen == "127.0.0.1:8765"
 
     def test_unknown_section_env_ignored(
         self, valid_toml_path: Path

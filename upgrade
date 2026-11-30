@@ -13,22 +13,21 @@ set -euo pipefail
 
 VERSION="1.0.0"
 PYTHON="${PYTHON:-python3}"
-PIP="${PIP:-pip3}"
 
 # ---- 确定安装路径 ----
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OS="$(uname -s)"
 
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-    cat <<'HELP'
-用法: ./upgrade [选项]
-
-升级 Cat MCP 服务器到最新版本。保留配置和数据文件。
-
-选项：
-  --prefix=PATH    指定安装前缀（默认 /opt/cat-mcp 或 ~/.local/opt/cat-mcp）
-  --help           显示本帮助
-HELP
+    # 用 printf 而非 heredoc：macOS 自带 bash 3.2 处理含中文的长 heredoc 会卡死
+    printf '%s\n' \
+        '用法: ./upgrade [选项]' \
+        '' \
+        '升级 Cat MCP 服务器到最新版本。保留配置和数据文件。' \
+        '' \
+        '选项：' \
+        '  --prefix=PATH    指定安装前缀（默认 /opt/cat-mcp 或 ~/.local/opt/cat-mcp）' \
+        '  --help           显示本帮助'
     exit 0
 fi
 
@@ -42,7 +41,8 @@ for arg in "$@"; do
 done
 
 if [ -z "$PREFIX" ]; then
-    if [ "$OS" = "Linux" ]; then
+    # 仅 Linux 且 root 才使用系统路径 /opt；其余情况（含 macOS、非 root）落到用户目录
+    if [ "$OS" = "Linux" ] && [ "$(id -u)" = "0" ]; then
         PREFIX="/opt/cat-mcp"
     else
         PREFIX="$HOME/.local/opt/cat-mcp"
@@ -60,7 +60,8 @@ OLD_VERSION="$(cat "$PREFIX/VERSION")"
 DATA_DIR="/var/lib/cat"
 CONFIG_DIR="/etc/cat"
 
-if [ "$OS" != "Linux" ]; then
+# 仅 Linux 且 root 使用系统路径；非 Linux 或非 root 一律落到 prefix 下，绝不写系统目录
+if [ "$OS" != "Linux" ] || [ "$(id -u)" != "0" ]; then
     DATA_DIR="$PREFIX/var"
     CONFIG_DIR="$PREFIX/etc"
 fi
@@ -101,14 +102,9 @@ fi
 echo "[2/4] 更新代码..."
 cd "$SCRIPT_DIR"
 
-if command -v uv &>/dev/null; then
-    echo "  使用 uv 更新..."
-    uv pip install --system -e . 2>/dev/null || \
-        uv pip install -e .
-else
-    echo "  使用 pip 更新..."
-    $PIP install --no-cache-dir -e .
-fi
+# 使用所选 Python 自带的 pip，确保装进同一个解释器环境（不依赖 uv/PATH 上的 pip3）
+echo "  使用 $PYTHON -m pip 更新..."
+"$PYTHON" -m pip install --no-cache-dir -e .
 
 # ---- 更新版本记录 ----
 echo "[3/4] 更新版本记录..."
@@ -117,11 +113,11 @@ echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$PREFIX/INSTALL_TIME"
 
 # ---- 重启服务 ----
 echo "[4/4] 重启服务..."
-if [ "$OS" = "Linux" ] && systemctl is-active --quiet cat-mcp 2>/dev/null; then
+if [ "$OS" = "Linux" ] && [ "$(id -u)" = "0" ] && systemctl is-active --quiet cat-mcp 2>/dev/null; then
     echo "  重启 cat-mcp 服务..."
     systemctl restart cat-mcp 2>/dev/null || echo "  重启失败，请手动执行: sudo systemctl restart cat-mcp"
     systemctl status cat-mcp --no-pager 2>/dev/null || true
-elif [ "$OS" = "Linux" ] && [ -f "/etc/systemd/system/cat-mcp.service" ]; then
+elif [ "$OS" = "Linux" ] && [ "$(id -u)" = "0" ] && [ -f "/etc/systemd/system/cat-mcp.service" ]; then
     echo "  服务未运行，跳过重启。使用: sudo systemctl start cat-mcp"
 else
     echo "  非 systemd 环境，请手动重启 Cat 进程"

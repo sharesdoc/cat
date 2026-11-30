@@ -123,22 +123,32 @@ def _register_cat_directory_ops_tools(
         # 5. 并发配额
         check_concurrency(subject)
 
-        # 5a. 可选的 CWD 版本校验（尽早执行，先于安全检查）
-        if cwd_version is not None:
-            from cat_mcp.fs.lock import get_lock_manager
-
-            lock_mgr = get_lock_manager()
-            lock_mgr.check_cwd_version(workspace, cwd_version)
-
         try:
+            # 5a. 可选的 CWD 版本校验（尽早执行，先于安全检查；置于 try 内保证槽位释放）
+            if cwd_version is not None:
+                from cat_mcp.fs.lock import get_lock_manager
+
+                lock_mgr = get_lock_manager()
+                lock_mgr.check_cwd_version(workspace, cwd_version)
+
             # 创建 SecurePathResolver
             from cat_mcp.fs.paths import SecurePathResolver
 
             resolver = SecurePathResolver(project_root)
 
             # 6. 安全解析 path（拒绝越界/symlink/特殊文件）
-            with resolver.resolve(path, base=base) as rp:
-                resolved_path = rp.resolved_path
+            try:
+                with resolver.resolve(path, base=base) as rp:
+                    resolved_path = rp.resolved_path
+            except CatError as exc:
+                # parents=True 时中间目录允许尚不存在：改用纯字符串规范化得到目标路径。
+                # 格式/越界/symlink 校验已在 resolve 内先于 ENOENT 触发，缺失组件之后
+                # 的部分尚不存在，逐级创建时会再次经 resolver 安全校验。
+                if not (parents and exc.error_code == ErrorCode.FILE_NOT_FOUND):
+                    raise
+                from cat_mcp.fs.paths import _normalize
+
+                resolved_path = _normalize(path, base)
 
             # 7. 敏感文件检查（检查最终目标路径）
             from cat_mcp.fs.sensitive import get_checker as get_sensitive_checker
@@ -214,16 +224,16 @@ def _register_cat_directory_ops_tools(
             )
 
             return {"created": created}
-        except CatError:
+        except CatError as exc:
             # 失败路径的审计日志
             try:
-                from cat_mcp.fs.audit import get_audit_logger
+                from cat_mcp.fs.audit import audit_outcome_for, get_audit_logger
 
                 get_audit_logger().log(
                     subject=subject,
                     project_id=project_id,
                     action="write.create_directory",
-                    outcome="failure",
+                    outcome=audit_outcome_for(exc),
                     path=path,
                     workspace_id=workspace_id,
                     correlation_id=request_id,
@@ -422,13 +432,10 @@ def _mkdir_level(
     """
     # 解析父目录
     try:
-        parent_path = PurePosixPath(target).parent
-        parent_str = parent_path.as_posix() if parent_path.as_posix() != "." else "."
-        dir_name = PurePosixPath(target).name
-
-        with resolver.resolve(parent_str) as rp:
+        # resolve(target) 返回的 dir_fd 即 target 的父目录 fd，rp.name 为末级名
+        with resolver.resolve(target) as rp:
             try:
-                os.mkdir(dir_name, mode=0o755, dir_fd=rp.dir_fd)
+                os.mkdir(rp.name, mode=0o755, dir_fd=rp.dir_fd)
             except OSError as exc:
                 if exc.errno == errno.EEXIST:
                     # 并发创建场景，不视为错误

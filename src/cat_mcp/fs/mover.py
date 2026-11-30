@@ -116,8 +116,10 @@ def _register_cat_move_tools(
         base = _resolve_base(path_base, workspace)
 
         # 并发配额（放在 try 块内，确保 finally 总能释放）
+        slot_acquired = False
         try:
             check_concurrency(subject)
+            slot_acquired = True
 
             # CWD 版本校验
             if cwd_version is not None:
@@ -184,6 +186,12 @@ def _register_cat_move_tools(
                     ).hexdigest(),
                 )
                 if not is_new:
+                    # 仅 committed 的重放才算成功；prepared/in_doubt 说明上次未完成，不得当成功
+                    if op.get("status") != "committed":
+                        raise CatError(
+                            ErrorCode.OPERATION_FAILED,
+                            "Previous request with this request_id is not completed",
+                        )
                     return {"operation_id": op.get("id", "")}
                 op_id = op.get("id", request_id)
 
@@ -221,15 +229,15 @@ def _register_cat_move_tools(
             )
 
             return {"operation_id": request_id or ""}
-        except CatError:
+        except CatError as exc:
             try:
-                from cat_mcp.fs.audit import get_audit_logger
+                from cat_mcp.fs.audit import audit_outcome_for, get_audit_logger
 
                 get_audit_logger().log(
                     subject=subject,
                     project_id=project_id,
                     action="write.move",
-                    outcome="failure",
+                    outcome=audit_outcome_for(exc),
                     path=f"{source}→{destination}",
                     workspace_id=workspace_id,
                     correlation_id=request_id,
@@ -238,7 +246,8 @@ def _register_cat_move_tools(
                 logger.warning("Failed to log audit failure for move")
             raise
         finally:
-            get_quota_manager().release_concurrency(subject)
+            if slot_acquired:
+                get_quota_manager().release_concurrency(subject)
 
 
 # ---------------------------------------------------------------------------

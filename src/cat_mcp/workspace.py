@@ -89,7 +89,7 @@ class WorkspaceManager:
             )
 
         # 2. 授权校验（至少需要 read）
-        if not self._checker.check(subject, project_id, ".", "read"):
+        if not self._checker.has_any_grant(subject, project_id, "read"):
             raise CatError(
                 ErrorCode.FORBIDDEN,
                 "Not authorized to access this project",
@@ -273,7 +273,7 @@ class WorkspaceManager:
 
         # 授权重校验（防止打开后授权被撤销）
         project_id = workspace.get("project_id", "")
-        if not self._checker.check(subject, project_id, ".", "read"):
+        if not self._checker.has_any_grant(subject, project_id, "read"):
             raise CatError(
                 ErrorCode.FORBIDDEN,
                 "Authorization revoked for this project",

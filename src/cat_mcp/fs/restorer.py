@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import stat as stat_module
 from typing import Any
 
 from cat_mcp.errors import CatError, ErrorCode
@@ -27,6 +28,26 @@ logger = logging.getLogger(__name__)
 # .cat_backup 子目录名
 _BACKUP_DIR = ".cat_backup"
 _TRASH_DIR = ".cat_trash"
+# 回收条目元数据子目录（位于 .cat_trash 内，每条目一个 <name>.json）
+_TRASH_META_DIR = ".meta"
+
+
+def _read_trash_owner(project_root: str, entry_name: str) -> str | None:
+    """读取回收条目的归属 subject；元数据缺失或损坏返回 None。
+
+    Args:
+        project_root: 工程根目录。
+        entry_name: 回收区顶层条目名（trash_path 第一段）。
+    """
+    import json
+
+    meta = os.path.join(project_root, _TRASH_DIR, _TRASH_META_DIR, entry_name + ".json")
+    try:
+        with open(meta, "r", encoding="utf-8") as f:
+            owner = json.load(f).get("subject")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return owner if isinstance(owner, str) and owner else None
 
 
 def _restore_file(
@@ -79,33 +100,29 @@ def _restore_file(
             "revision_id and trash_path are mutually exclusive",
         )
 
-    # 路径安全检查
+    # 路径安全检查 + ACL（restore 权限）：先于任何目标/源文件内容读取
     resolver = SecurePathResolver(project_root)
     try:
-        resolved = resolver.resolve(path)
+        with resolver.resolve(path) as rp:
+            target_path = rp.resolved_path
+            if _check_sensitive(target_path):
+                raise CatError(ErrorCode.UNSAFE_PATH, f"Path {path!r} is sensitive")
     except CatError:
         raise
     except Exception as exc:
         raise CatError(ErrorCode.INVALID_PATH, f"Invalid path: {exc}")
 
-    if _check_sensitive(resolved.resolved_path):
-        raise CatError(ErrorCode.UNSAFE_PATH, f"Path {path!r} is sensitive")
+    # ACL 授权校验（restore 动作，与 write/delete 分离；前移到读文件之前）
+    access_checker = get_access_checker()
+    if not access_checker.check(subject, project_id, target_path, "restore"):
+        raise CatError(
+            ErrorCode.FORBIDDEN,
+            "Not authorized to restore to this path",
+        )
 
-    target_path = resolved.resolved_path
-
-    # 检查当前文件状态：已存在且被修改时不覆盖
-    current_exists = os.path.isfile(target_path)
-    current_hash = None
-
-    if current_exists:
-        try:
-            with open(target_path, "rb") as f:
-                current_hash = hashlib.sha256(f.read()).hexdigest()
-        except OSError as exc:
-            raise CatError(
-                ErrorCode.OPERATION_FAILED,
-                f"Cannot read current file: {exc}",
-            )
+    # trash_path 兼容带 .cat_trash/ 前缀（cat_trash_path 的返回值）与不带前缀两种形式
+    if trash_path and trash_path.startswith(_TRASH_DIR + "/"):
+        trash_path = trash_path[len(_TRASH_DIR) + 1:]
 
     # --- 模式 1：从 revision 恢复 ---
     source_path: str | None = None
@@ -178,10 +195,26 @@ def _restore_file(
                 "Trash path is outside .cat_trash directory",
             )
 
+        # 元数据目录不可作为恢复源
+        rel_parts = os.path.relpath(real_trash, expected_trash).split(os.sep)
+        if rel_parts[0] == _TRASH_META_DIR:
+            raise CatError(
+                ErrorCode.FORBIDDEN, "Trash metadata cannot be restored",
+            )
+
         if not os.path.isfile(real_trash):
             raise CatError(
                 ErrorCode.FILE_NOT_FOUND,
                 f"Trash file not found: {trash_path}",
+            )
+
+        # 归属校验：回收条目元数据记录删除者，仅本人可恢复；
+        # 元数据缺失/损坏一律拒绝（fail closed，不泄露细节）
+        owner = _read_trash_owner(project_root, rel_parts[0])
+        if owner is None or owner != subject:
+            raise CatError(
+                ErrorCode.FORBIDDEN,
+                "Trash entry does not belong to this subject",
             )
 
         source_path = real_trash
@@ -189,6 +222,38 @@ def _restore_file(
 
     if source_path is None:
         raise CatError(ErrorCode.INTERNAL_ERROR, "Restore source not determined")
+
+    # 当前目标文件状态（ACL 与源归属校验通过后才读取）
+    current_exists = False
+    current_hash = None
+    try:
+        with resolver.resolve(path) as rp:
+            try:
+                st = rp.stat(follow_symlinks=False)
+                current_exists = True
+            except CatError as exc:
+                # 目标不存在（含中间目录缺失）是合法的恢复场景
+                if exc.error_code != ErrorCode.FILE_NOT_FOUND:
+                    raise
+            if current_exists:
+                if not stat_module.S_ISREG(st.st_mode):
+                    raise CatError(
+                        ErrorCode.OPERATION_FAILED,
+                        f"Target {path!r} exists and is not a regular file",
+                    )
+                try:
+                    fd = rp.open(os.O_RDONLY)
+                    with os.fdopen(fd, "rb") as f:
+                        current_hash = hashlib.sha256(f.read()).hexdigest()
+                except OSError as exc:
+                    raise CatError(
+                        ErrorCode.OPERATION_FAILED,
+                        f"Cannot read current file: {exc}",
+                    )
+    except CatError:
+        raise
+    except Exception as exc:
+        raise CatError(ErrorCode.INVALID_PATH, f"Invalid path: {exc}")
 
     # 读取备份文件内容
     try:
@@ -218,23 +283,15 @@ def _restore_file(
                 "Use cat_write_file to force overwrite if needed.",
             )
 
-    # ACL 授权校验
-    access_checker = get_access_checker()
-    if not access_checker.check(subject, project_id, path, "write"):
-        raise CatError(
-            ErrorCode.FORBIDDEN,
-            "Not authorized to restore to this path",
-        )
-
     # 使用 AtomicWriter 写入
     atomic_writer = get_atomic_writer(project_root)
 
     # 并发槽位获取
     check_concurrency(subject)
 
-    # 幂等键（包含 path 防止不同目标被错误去重）
-    idempotent_input = (revision_id or trash_path or "") + "|" + path
-    final_request_id = request_id or f"restore_{hashlib.sha256(idempotent_input.encode()).hexdigest()[:16]}"
+    # 幂等：仅用户显式 request_id 才幂等；未传时交由 AtomicWriter 生成唯一键，
+    # 避免旧提交被命中导致"目标已再次删除"后二次恢复误报成功
+    final_request_id = request_id
 
     try:
         ctx = atomic_writer.prepare_write(
@@ -330,13 +387,31 @@ def _register_cat_restore_tools(
         if not project_root:
             raise CatError(ErrorCode.INTERNAL_ERROR, "Project root not configured")
 
-        return _restore_file(
-            state=state,
-            subject=subject,
-            project_root=project_root,
-            project_id=project_id,
-            path=path,
-            revision_id=revision_id,
-            trash_path=trash_path,
-            request_id=request_id,
-        )
+        try:
+            return _restore_file(
+                state=state,
+                subject=subject,
+                project_root=project_root,
+                project_id=project_id,
+                path=path,
+                revision_id=revision_id,
+                trash_path=trash_path,
+                request_id=request_id,
+            )
+        except Exception as exc:
+            # 失败/拒绝路径统一记审计（path 为工程相对路径）
+            try:
+                from cat_mcp.fs.audit import audit_outcome_for, get_audit_logger
+
+                get_audit_logger().log(
+                    subject=subject,
+                    project_id=project_id,
+                    action="restore",
+                    outcome=audit_outcome_for(exc),
+                    path="" if os.path.isabs(path) else path,
+                    workspace_id=workspace_id,
+                    correlation_id=request_id,
+                )
+            except Exception:
+                logger.warning("Failed to log audit failure for restore")
+            raise

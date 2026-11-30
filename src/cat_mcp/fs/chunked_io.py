@@ -9,7 +9,11 @@
 - 每块校验 SHA-256 哈希
 - finish 时校验总大小和总 SHA-256 后原子提交
 - 上传租期 + 超时清理
-- 目标路径经 SecurePathResolver + SensitiveFileChecker 校验
+- 目标路径经 SecurePathResolver（with 管理 fd，base=工作空间 cwd）+ SensitiveFileChecker 校验
+- begin/chunk/finish 均做 AccessChecker "write" 授权；cat_read_chunk 做 "read" 授权
+- create/replace 语义：create 目标必须不存在；replace 必须传 expected_version，
+  finish 时经 prepare_write 锁内校验版本（消除 TOCTOU）
+- 并发配额、审计（成功/失败/拒绝）与 writer.py 一致
 - finish 前不修改目标文件
 """
 # 依据: CAT-33
@@ -18,7 +22,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
+import stat as stat_module
 import os
 import secrets
 import time
@@ -43,6 +49,9 @@ _MAX_CHUNKS = 10_000
 
 # .cat_uploads 子目录名
 _UPLOADS_DIR = ".cat_uploads"
+
+# 每个主体同时处于 active 的上传会话数上限
+_MAX_ACTIVE_UPLOADS_PER_SUBJECT = 16
 
 
 def _generate_upload_id() -> str:
@@ -130,6 +139,61 @@ def _get_active_upload(
     return session
 
 
+def _expire_stale_sessions(state: Any) -> None:
+    """清理已过租期的 active 会话：删除临时块文件并标记为 expired。
+
+    失败仅告警，不影响调用方主流程。
+    """
+    try:
+        for sess in state.expire_stale_uploads(_now_iso()):
+            try:
+                proj = state.get_project(sess["project_id"])
+                if proj is not None:
+                    root = proj.get("root_path", "")
+                    _cleanup_chunks(root, sess["upload_id"], state.get_upload_chunks(sess["upload_id"]))
+                    try:
+                        os.unlink(_meta_path(root, sess["upload_id"]))
+                    except OSError:
+                        pass
+                state.update_upload_session_status(sess["upload_id"], "expired")
+            except Exception:
+                logger.warning("Failed to expire upload %s", sess.get("upload_id"))
+    except Exception:
+        logger.warning("expire_stale_uploads failed")
+
+
+def _idempotent_finish_result(
+    state: Any, subject: str, upload_id: str, request_id: str | None,
+) -> dict[str, Any] | None:
+    """若同一 finish 请求此前已成功提交，返回原结果，否则返回 ``None``。
+
+    命中条件：会话属于 *subject*，且该主体下存在同 request_id（缺省用 upload_id）、
+    input_digest 等于会话 expected_sha256 的 committed 操作。命中后补标会话 completed。
+    """
+    session = state.get_upload_session(upload_id)
+    if session is None or session["subject"] != subject:
+        return None
+    op = state.get_operation(request_id or upload_id, subject)
+    if op is None or op.get("status") != "committed":
+        return None
+    if op.get("input_digest") != session["expected_sha256"]:
+        return None
+    if session["status"] == "active":
+        state.update_upload_session_status(upload_id, "completed")
+        proj = state.get_project(session["project_id"])
+        if proj is not None:
+            _cleanup_chunks(proj.get("root_path", ""), upload_id, state.get_upload_chunks(upload_id))
+    return {
+        "upload_id": upload_id,
+        "path": session["path"],
+        "size": session["expected_size"],
+        "sha256": session["expected_sha256"],
+        "version": session["expected_sha256"],
+        "operation_id": op["id"],
+        "idempotent_replay": True,
+    }
+
+
 def _fresh_session_total(state: Any, upload_id: str) -> int:
     """从数据库重新读取 session 的 total_received 值。
 
@@ -139,6 +203,142 @@ def _fresh_session_total(state: Any, upload_id: str) -> int:
     if session is None:
         raise CatError(ErrorCode.UPLOAD_NOT_FOUND, f"Upload {upload_id!r} not found")
     return int(session.get("total_received", 0))
+
+
+# ---------------------------------------------------------------------------
+# cat_begin_upload — 启动上传
+# ---------------------------------------------------------------------------
+
+
+
+# ---------------------------------------------------------------------------
+# 公共辅助：审计 / 授权 / 路径解析 / 会话元数据
+# ---------------------------------------------------------------------------
+
+
+def _audit(
+    subject: str,
+    project_id: str,
+    action: str,
+    outcome: str,
+    path: str,
+    workspace_id: str | None = None,
+    nbytes: int = 0,
+    correlation_id: str | None = None,
+) -> None:
+    """写审计日志；失败仅告警，不影响主流程。
+
+    Args:
+        subject: 主体。
+        project_id: 工程 ID。
+        action: 动作（``write.create``/``write.replace``/``read``/``denied``）。
+        outcome: ``success``/``failure``/``denied``。
+        path: 工程相对路径；绝对路径会被清空，避免泄露文件系统结构。
+        workspace_id: 工作空间 ID。
+        nbytes: 涉及字节数。
+        correlation_id: 关联 ID。
+    """
+    try:
+        from cat_mcp.fs.audit import get_audit_logger
+
+        safe_path = "" if os.path.isabs(path) else path
+        get_audit_logger().log(
+            subject=subject,
+            project_id=project_id,
+            action=action,
+            outcome=outcome,
+            path=safe_path,
+            workspace_id=workspace_id,
+            bytes=nbytes,
+            correlation_id=correlation_id,
+        )
+    except Exception:
+        logger.warning("Failed to log audit event for %s", action)
+
+
+def _check_target_allowed(
+    subject: str,
+    project_id: str,
+    workspace_id: str,
+    resolved_path: str,
+    action: str,
+) -> None:
+    """校验解析后路径：不得在上传临时目录、非敏感文件、且主体拥有 *action* 权限。
+
+    不满足时先写 denied 审计，再抛 ``FORBIDDEN``。
+
+    Args:
+        subject: 主体。
+        project_id: 工程 ID。
+        workspace_id: 工作空间 ID。
+        resolved_path: 工程相对规范路径。
+        action: ``"read"`` 或 ``"write"``。
+
+    Raises:
+        CatError (FORBIDDEN): 敏感文件、内部目录或未授权。
+    """
+    from cat_mcp.acl import get_access_checker
+    from cat_mcp.fs.sensitive import is_sensitive
+
+    first = resolved_path.split("/", 1)[0]
+    if first == _UPLOADS_DIR or is_sensitive(resolved_path):
+        _audit(subject, project_id, "denied", "denied", resolved_path, workspace_id)
+        raise CatError(ErrorCode.FORBIDDEN, "Access to sensitive file is denied")
+
+    if not get_access_checker().check(subject, project_id, resolved_path, action):
+        _audit(subject, project_id, "denied", "denied", resolved_path, workspace_id)
+        raise CatError(
+            ErrorCode.FORBIDDEN,
+            f"Not authorized to {action} this file",
+        )
+
+
+def _meta_path(project_root: str, upload_id: str) -> str:
+    """返回上传会话元数据（mode/expected_version）文件路径。"""
+    return os.path.join(_get_uploads_dir(project_root), f"{upload_id}.meta")
+
+
+def _load_meta(project_root: str, upload_id: str) -> dict[str, Any]:
+    """读取会话元数据；缺失时按 create 语义。"""
+    try:
+        with open(_meta_path(project_root, upload_id), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"mode": "create", "expected_version": None}
+
+
+def _target_exists(rp: Any, path: str) -> bool:
+    """用 ``rp.stat`` 判断目标是否存在；目录视为错误。
+
+    Raises:
+        CatError (IS_DIRECTORY): 目标是目录。
+    """
+    try:
+        st = rp.stat(follow_symlinks=False)
+    except CatError as exc:
+        if exc.error_code == ErrorCode.FILE_NOT_FOUND:
+            return False
+        raise
+    if stat_module.S_ISDIR(st.st_mode):
+        raise CatError(ErrorCode.IS_DIRECTORY, f"Target is a directory: {path}")
+    return True
+
+
+def _validate_mode(mode: str, expected_version: str | None) -> None:
+    """校验 mode / expected_version 组合。"""
+    if mode not in ("create", "replace"):
+        raise CatError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"mode must be 'create' or 'replace', got {mode!r}",
+        )
+    if mode == "replace" and expected_version is None:
+        raise CatError(
+            ErrorCode.INVALID_ARGUMENT,
+            "expected_version is required when mode='replace'",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -157,12 +357,37 @@ def _begin_upload(
     expected_size: int,
     expected_sha256: str,
     *,
+    mode: str = "create",
+    expected_version: str | None = None,
+    base: str = ".",
     ttl: int = _DEFAULT_UPLOAD_TTL,
 ) -> dict[str, Any]:
-    """启动一个新的分块上传 session。"""
-    from cat_mcp.fs.paths import SecurePathResolver
-    from cat_mcp.fs.sensitive import is_sensitive as _check_sensitive
+    """启动一个新的分块上传 session。
 
+    先做路径解析、敏感检查、``write`` 授权，再按 mode 检查目标存在性，
+    session 中保存工程相对规范路径。
+
+    Args:
+        state: StateManager。
+        workspace_mgr: WorkspaceManager。
+        subject: 主体。
+        workspace_id: 工作空间 ID。
+        project_id: 工程 ID。
+        project_root: 工程根。
+        path: 目标路径（相对 *base*）。
+        expected_size: 预期总字节数。
+        expected_sha256: 预期总 SHA-256。
+        mode: ``create`` 或 ``replace``。
+        expected_version: replace 必须提供的旧版本哈希。
+        base: 解析基准（工作空间 cwd）。
+        ttl: 租期秒数。
+
+    Raises:
+        CatError: 参数/路径/授权/存在性错误。
+    """
+    from cat_mcp.fs.paths import SecurePathResolver
+
+    _validate_mode(mode, expected_version)
     if expected_size <= 0:
         raise CatError(
             ErrorCode.INVALID_ARGUMENT,
@@ -181,21 +406,60 @@ def _begin_upload(
 
     resolver = SecurePathResolver(project_root)
     try:
-        resolved = resolver.resolve(path)
-    except CatError:
+        with resolver.resolve(path, base=base) as rp:
+            resolved_path = rp.resolved_path
+            _check_target_allowed(subject, project_id, workspace_id, resolved_path, "write")
+            exists = _target_exists(rp, path)
+    except CatError as exc:
+        if exc.error_code != ErrorCode.FORBIDDEN:
+            _audit(subject, project_id, f"write.{mode}", "failure", path, workspace_id)
         raise
-    except Exception as exc:
-        raise CatError(ErrorCode.INVALID_PATH, f"Invalid path: {exc}")
 
-    if _check_sensitive(resolved.resolved_path):
-        raise CatError(ErrorCode.UNSAFE_PATH, f"Path {path!r} is sensitive")
-
-    if os.path.exists(resolved.resolved_path):
+    if mode == "create" and exists:
+        _audit(subject, project_id, "write.create", "failure", resolved_path, workspace_id)
         raise CatError(
             ErrorCode.FILE_ALREADY_EXISTS,
             f"Target file {path!r} already exists",
         )
+    if mode == "replace" and not exists:
+        _audit(subject, project_id, "write.replace", "failure", resolved_path, workspace_id)
+        raise CatError(ErrorCode.FILE_NOT_FOUND, f"Target file {path!r} not found")
 
+    # 先清理过期会话，再校验每主体会话数上限与并发配额
+    _expire_stale_sessions(state)
+    if state.count_active_uploads(subject) >= _MAX_ACTIVE_UPLOADS_PER_SUBJECT:
+        _audit(subject, project_id, f"write.{mode}", "failure", resolved_path, workspace_id)
+        raise CatError(
+            ErrorCode.LIMIT_EXCEEDED,
+            f"Too many active uploads (max {_MAX_ACTIVE_UPLOADS_PER_SUBJECT} per subject)",
+        )
+
+    from cat_mcp.fs.quota import check_concurrency, get_quota_manager
+
+    check_concurrency(subject)
+    try:
+        return _create_session(
+            state, subject, workspace_id, project_id, project_root, resolved_path,
+            expected_size, expected_sha256, mode, expected_version, ttl,
+        )
+    finally:
+        get_quota_manager().release_concurrency(subject)
+
+
+def _create_session(
+    state: Any,
+    subject: str,
+    workspace_id: str,
+    project_id: str,
+    project_root: str,
+    resolved_path: str,
+    expected_size: int,
+    expected_sha256: str,
+    mode: str,
+    expected_version: str | None,
+    ttl: int,
+) -> dict[str, Any]:
+    """写会话元数据与数据库记录并返回 begin 的响应体（配额已由调用方获取）。"""
     _ensure_uploads_dir(project_root)
 
     upload_id = _generate_upload_id()
@@ -203,12 +467,18 @@ def _begin_upload(
     exp_dt = datetime.fromtimestamp(expires, tz=timezone.utc)
     expires_at = exp_dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{exp_dt.microsecond // 1000:03d}Z"
 
+    try:
+        with open(_meta_path(project_root, upload_id), "w", encoding="utf-8") as f:
+            json.dump({"mode": mode, "expected_version": expected_version}, f)
+    except OSError as exc:
+        raise CatError(ErrorCode.OPERATION_FAILED, f"Failed to write upload metadata: {exc}")
+
     state.create_upload_session(
         upload_id=upload_id,
         subject=subject,
         workspace_id=workspace_id,
         project_id=project_id,
-        path=path,
+        path=resolved_path,
         expected_size=expected_size,
         expected_sha256=expected_sha256.lower(),
         expires_at=expires_at,
@@ -216,6 +486,7 @@ def _begin_upload(
 
     return {
         "upload_id": upload_id,
+        "mode": mode,
         "expected_size": expected_size,
         "expected_sha256": expected_sha256.lower(),
         "expires_at": expires_at,
@@ -249,6 +520,11 @@ def _upload_chunk(
         raise CatError(ErrorCode.PROJECT_NOT_FOUND, "Project not found")
     project_root: str = project.get("root_path", "")
 
+    # 每块都复核写授权（授权可能在 begin 之后被撤销）
+    _check_target_allowed(
+        subject, project_id, session["workspace_id"], session["path"], "write",
+    )
+
     if chunk_index < 0:
         raise CatError(ErrorCode.INVALID_ARGUMENT, "chunk_index must be >= 0")
     if chunk_index >= _MAX_CHUNKS:
@@ -271,6 +547,27 @@ def _upload_chunk(
     if len(chunk_data) == 0 and session["expected_size"] > 0:
         raise CatError(ErrorCode.INVALID_ARGUMENT, "Empty chunk not allowed")
 
+    from cat_mcp.fs.quota import check_concurrency, get_quota_manager
+
+    check_concurrency(subject)
+    try:
+        return _store_chunk(
+            state, session, upload_id, project_root, chunk_index, chunk_data, chunk_sha256,
+        )
+    finally:
+        get_quota_manager().release_concurrency(subject)
+
+
+def _store_chunk(
+    state: Any,
+    session: dict[str, Any],
+    upload_id: str,
+    project_root: str,
+    chunk_index: int,
+    chunk_data: bytes,
+    chunk_sha256: str,
+) -> dict[str, Any]:
+    """校验块哈希与累计大小后落盘并记录（并发配额已由调用方获取）。"""
     actual_hash = _compute_sha256(chunk_data)
     if actual_hash != chunk_sha256.lower():
         raise CatError(
@@ -278,9 +575,20 @@ def _upload_chunk(
             f"Chunk SHA-256 mismatch: expected {chunk_sha256}, got {actual_hash}",
         )
 
+    # 该块是否已存在：重发同一块时按差值计算，先减去旧块大小（避免误报 FILE_TOO_LARGE）
+    temp_path = _get_temp_upload_path(project_root, upload_id, chunk_index)
+    chunks = state.get_upload_chunks(upload_id)
+    is_duplicate = any(c["chunk_index"] == chunk_index for c in chunks)
+    old_size = 0
+    if is_duplicate:
+        try:
+            old_size = os.path.getsize(temp_path)
+        except OSError:
+            old_size = 0
+
     # 从 DB 重新读取 total_received（防止并发双倍计数）
     current_total = _fresh_session_total(state, upload_id)
-    new_total = current_total + len(chunk_data)
+    new_total = current_total - old_size + len(chunk_data)
     if new_total > session["expected_size"]:
         raise CatError(
             ErrorCode.FILE_TOO_LARGE,
@@ -292,12 +600,6 @@ def _upload_chunk(
             f"Upload would exceed maximum size {_MAX_UPLOAD_TOTAL}",
         )
 
-    # 检查该 chunk 是否已存在（避免重复块双倍计数）
-    chunks = state.get_upload_chunks(upload_id)
-    existing_indices = {c["chunk_index"] for c in chunks}
-    is_duplicate = chunk_index in existing_indices
-
-    temp_path = _get_temp_upload_path(project_root, upload_id, chunk_index)
     try:
         with open(temp_path, "wb") as f:
             f.write(chunk_data)
@@ -308,6 +610,8 @@ def _upload_chunk(
         state.record_upload_chunk(upload_id, chunk_index, actual_hash, temp_path)
         if not is_duplicate:
             state.increment_upload_chunks(upload_id, len(chunk_data))
+        elif len(chunk_data) != old_size:
+            state.adjust_upload_received(upload_id, len(chunk_data) - old_size)
     except Exception:
         try:
             os.unlink(temp_path)
@@ -336,13 +640,39 @@ def _finish_upload(
     subject: str,
     upload_id: str,
     request_id: str | None = None,
+    *,
+    workspace_mgr: Any = None,
 ) -> dict[str, Any]:
-    """完成上传：组装所有块、计算总哈希、验证后通过 AtomicWriter 原子提交。
+    """完成上传：复核授权与版本、组装所有块、校验总哈希后经 AtomicWriter 原子提交。
 
-    先计算总 SHA-256 再提交，确保哈希不匹配时不会产生 committed 状态。
-    使用事务保护并发 finish/abort 竞态。
+    流程：会话/工作空间校验 → 路径解析(with) → 敏感+write 授权 → 并发配额
+    → 按 create/replace 校验存在性 → 块连续性/大小/总哈希 → prepare_write
+    (replace 传 expected_version，锁内校验) → commit → 审计。
+
+    Args:
+        state: StateManager。
+        idempotency_checker: 保留参数（兼容）。
+        subject: 主体。
+        upload_id: 上传 ID。
+        request_id: 幂等/关联请求 ID。
+        workspace_mgr: WorkspaceManager，用于校验会话所属工作空间仍有效。
+
+    Raises:
+        CatError: FORBIDDEN / FILE_ALREADY_EXISTS / VERSION_CONFLICT /
+            CHUNK_HASH_MISMATCH 等。
     """
+    from cat_mcp.fs.paths import SecurePathResolver
+    from cat_mcp.fs.quota import check_concurrency, get_quota_manager
+
+    # 幂等命中优先于会话状态/目标存在性检查：重试已成功的 finish 返回原结果
+    replay = _idempotent_finish_result(state, subject, upload_id, request_id)
+    if replay is not None:
+        return replay
+
     session = _get_active_upload(state, upload_id, subject)
+    workspace_id: str = session["workspace_id"]
+    if workspace_mgr is not None:
+        workspace_mgr.get_workspace(subject, workspace_id)
 
     project_id = session["project_id"]
     project = state.get_project(project_id)
@@ -350,19 +680,69 @@ def _finish_upload(
         raise CatError(ErrorCode.PROJECT_NOT_FOUND, "Project not found")
     project_root: str = project.get("root_path", "")
 
-    target_path: str = session["path"]
+    target_path: str = session["path"]  # 工程相对规范路径（begin 时已解析）
     expected_size: int = session["expected_size"]
     expected_sha256: str = session["expected_sha256"]
 
+    meta = _load_meta(project_root, upload_id)
+    mode: str = meta.get("mode", "create")
+    expected_version: str | None = meta.get("expected_version")
+    _validate_mode(mode, expected_version)
+    action = f"write.{mode}"
+
+    check_concurrency(subject)
+    try:
+        resolver = SecurePathResolver(project_root)
+        try:
+            with resolver.resolve(target_path) as rp:
+                resolved_path = rp.resolved_path
+                _check_target_allowed(subject, project_id, workspace_id, resolved_path, "write")
+                exists = _target_exists(rp, target_path)
+            if mode == "create" and exists:
+                raise CatError(
+                    ErrorCode.FILE_ALREADY_EXISTS,
+                    f"Target file {target_path!r} already exists",
+                )
+            if mode == "replace" and not exists:
+                raise CatError(ErrorCode.FILE_NOT_FOUND, f"Target file {target_path!r} not found")
+
+            result = _assemble_and_commit(
+                state, session, upload_id, project_root, resolved_path,
+                mode, expected_version, subject, request_id,
+            )
+        except CatError as exc:
+            if exc.error_code != ErrorCode.FORBIDDEN:
+                _audit(subject, project_id, action, "failure", target_path,
+                       workspace_id, correlation_id=request_id)
+            raise
+        except Exception:
+            _audit(subject, project_id, action, "failure", target_path,
+                   workspace_id, correlation_id=request_id)
+            raise
+
+        _audit(subject, project_id, action, "success", target_path, workspace_id,
+               nbytes=result["size"], correlation_id=request_id)
+        return result
+    finally:
+        get_quota_manager().release_concurrency(subject)
+
+
+def _assemble_and_commit(
+    state: Any,
+    session: dict[str, Any],
+    upload_id: str,
+    project_root: str,
+    target_path: str,
+    mode: str,
+    expected_version: str | None,
+    subject: str,
+    request_id: str | None,
+) -> dict[str, Any]:
+    """校验块完整性与总哈希，并通过 AtomicWriter 提交（replace 锁内校验版本）。"""
     from cat_mcp.fs.paths import SecurePathResolver
 
-    resolver = SecurePathResolver(project_root)
-    try:
-        resolved = resolver.resolve(target_path)
-    except CatError:
-        raise
-    except Exception as exc:
-        raise CatError(ErrorCode.INVALID_PATH, f"Invalid path: {exc}")
+    expected_size: int = session["expected_size"]
+    expected_sha256: str = session["expected_sha256"]
 
     chunks = state.get_upload_chunks(upload_id)
     if not chunks:
@@ -386,12 +766,13 @@ def _finish_upload(
             f"Total received {total_received} != expected {expected_size}",
         )
 
-    # 组装所有块内容并计算总 SHA-256（先计算哈希，再提交）
+    # 按块序号流式计算总 SHA-256（不把整体读入内存；提交时由 AtomicWriter 再流式写入）
     sha256_hash = hashlib.sha256()
-    assembled = bytearray()
+    chunk_files: list[str] = []
 
-    for chunk in chunks:
+    for chunk in sorted(chunks, key=lambda c: c["chunk_index"]):
         chunk_path: str = chunk["temp_path"]
+        chunk_files.append(chunk_path)
         try:
             with open(chunk_path, "rb") as cf:
                 while True:
@@ -399,7 +780,6 @@ def _finish_upload(
                     if not buf:
                         break
                     sha256_hash.update(buf)
-                    assembled.extend(buf)
         except OSError as exc:
             raise CatError(
                 ErrorCode.OPERATION_FAILED,
@@ -419,7 +799,10 @@ def _finish_upload(
     # 使用 AtomicWriter 原子写入
     from cat_mcp.fs.atomic import get_atomic_writer
 
-    atomic_writer = get_atomic_writer(project_root)
+    try:
+        atomic_writer = get_atomic_writer(project_root)
+    except RuntimeError:
+        atomic_writer = None
     if atomic_writer is None:
         from cat_mcp.fs.atomic import AtomicWriter
         from cat_mcp.fs.lock import get_lock_manager
@@ -431,19 +814,18 @@ def _finish_upload(
             lock_manager=get_lock_manager(),
         )
 
-    # prepare_write 写入临时文件并创建操作记录
+    # prepare_write 在锁内校验 expected_version（仅 replace），并创建操作记录
     commit_ctx = atomic_writer.prepare_write(
         file_path=target_path,
-        content=bytes(assembled),
+        content=None,
+        content_files=chunk_files,
         subject=subject,
         request_id=request_id or upload_id,
+        expected_version=expected_version if mode == "replace" else None,
     )
 
     try:
         atomic_writer.commit_write(commit_ctx)
-    except CatError:
-        atomic_writer.abort_write(commit_ctx)
-        raise
     except Exception:
         atomic_writer.abort_write(commit_ctx)
         raise
@@ -457,6 +839,8 @@ def _finish_upload(
         "path": target_path,
         "size": total_received,
         "sha256": total_hash,
+        "version": commit_ctx.file_hash,
+        "operation_id": commit_ctx.operation_id,
     }
 
 
@@ -525,15 +909,25 @@ def _read_chunk(
     *,
     mode: str = "text",
     encoding: str = "utf-8",
+    project_id: str = "",
+    base: str = ".",
 ) -> dict[str, Any]:
-    """读取文件的指定片段，支持文本和二进制（base64）模式。"""
+    """读取文件的指定片段，支持文本和二进制（base64）模式。
+
+    使用 SecurePathResolver（with + base=cwd）、``read`` 授权、敏感文件检查，
+    经 ``rp.open`` + fstat 仅读取常规文件，并记录读审计。
+
+    Raises:
+        CatError: INVALID_ARGUMENT / FORBIDDEN / FILE_NOT_FOUND / IS_DIRECTORY 等。
+    """
     from cat_mcp.fs.paths import SecurePathResolver
-    from cat_mcp.fs.sensitive import is_sensitive as _check_sensitive
 
     if offset < 0:
         raise CatError(ErrorCode.INVALID_ARGUMENT, "offset must be >= 0")
     if size <= 0:
         raise CatError(ErrorCode.INVALID_ARGUMENT, "size must be > 0")
+    if mode not in ("text", "base64"):
+        raise CatError(ErrorCode.INVALID_ARGUMENT, "mode must be 'text' or 'base64'")
     max_read = 10 * 1024 * 1024
     if size > max_read:
         raise CatError(
@@ -542,32 +936,30 @@ def _read_chunk(
         )
 
     resolver = SecurePathResolver(project_root)
-    try:
-        resolved = resolver.resolve(path)
-    except CatError:
-        raise
-    except Exception as exc:
-        raise CatError(ErrorCode.INVALID_PATH, f"Invalid path: {exc}")
+    with resolver.resolve(path, base=base) as rp:
+        resolved_path = rp.resolved_path
+        _check_target_allowed(subject, project_id, workspace_id, resolved_path, "read")
 
-    if _check_sensitive(resolved.resolved_path):
-        raise CatError(ErrorCode.UNSAFE_PATH, f"Path {path!r} is sensitive")
-
-    if not os.path.isfile(resolved.resolved_path):
-        raise CatError(ErrorCode.FILE_NOT_FOUND, f"File {path!r} not found")
-
-    file_size = os.path.getsize(resolved.resolved_path)
-    if offset >= file_size:
-        raise CatError(
-            ErrorCode.INVALID_ARGUMENT,
-            f"Offset {offset} exceeds file size {file_size}",
-        )
-
-    try:
-        with open(resolved.resolved_path, "rb") as f:
-            f.seek(offset)
-            data = f.read(size)
-    except OSError as exc:
-        raise CatError(ErrorCode.OPERATION_FAILED, f"Failed to read file: {exc}")
+        fd = rp.open(os.O_RDONLY)
+        try:
+            st = os.fstat(fd)
+            if stat_module.S_ISDIR(st.st_mode):
+                raise CatError(ErrorCode.IS_DIRECTORY, f"Path is a directory: {path}")
+            if not stat_module.S_ISREG(st.st_mode):
+                raise CatError(ErrorCode.UNSAFE_PATH, f"Not a regular file: {path}")
+            file_size = st.st_size
+            if offset >= file_size:
+                raise CatError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    f"Offset {offset} exceeds file size {file_size}",
+                )
+            try:
+                os.lseek(fd, offset, os.SEEK_SET)
+                data = os.read(fd, size)
+            except OSError as exc:
+                raise CatError(ErrorCode.OPERATION_FAILED, f"Failed to read file: {exc}")
+        finally:
+            os.close(fd)
 
     actual_size = len(data)
     end_offset = offset + actual_size
@@ -580,7 +972,7 @@ def _read_chunk(
                 ErrorCode.UNSUPPORTED_ENCODING,
                 f"Cannot decode as {encoding}: {exc}",
             )
-        return {
+        out: dict[str, Any] = {
             "path": path,
             "offset": offset,
             "size": actual_size,
@@ -590,16 +982,18 @@ def _read_chunk(
             "mode": "text",
         }
     else:
-        encoded = base64.b64encode(data).decode("ascii")
-        return {
+        out = {
             "path": path,
             "offset": offset,
             "size": actual_size,
             "end_offset": end_offset,
-            "data_base64": encoded,
+            "data_base64": base64.b64encode(data).decode("ascii"),
             "file_size": file_size,
             "mode": "base64",
         }
+
+    _audit(subject, project_id, "read", "success", resolved_path, workspace_id, nbytes=actual_size)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -618,32 +1012,45 @@ def _register_cat_chunked_io_tools(
 
     from cat_mcp.fs.idempotency import IdempotencyChecker
 
+    from cat_mcp.fs.writer import _resolve_base
+
     idempotency_checker = IdempotencyChecker(state)
+
+    def _project_root_of(project_id: str) -> str:
+        """取工程根，缺失时抛 CatError。"""
+        project = state.get_project(project_id)
+        if project is None:
+            raise CatError(ErrorCode.PROJECT_NOT_FOUND, "Project not found")
+        root = project.get("root_path", "")
+        if not root:
+            raise CatError(ErrorCode.INTERNAL_ERROR, "Project root not configured")
+        return root
 
     @cat_tool(
         server,
         name="cat_begin_upload",
         description=(
             "启动新的分块上传 session。返回 upload_id，后续 upload_chunk/finish/abort 使用。"
-            "需指定目标路径、预期总大小和预期 SHA-256。"
+            "需指定目标路径、预期总大小和预期 SHA-256。需要 write 权限。"
+            "mode='create'（默认）要求目标不存在；mode='replace' 要求目标存在并传 expected_version。"
             "Session 有租期限制（默认 1 小时），过期自动失效。"
         ),
+        destructive=True,
     )
     async def begin_upload_handler(
         workspace_id: str,
         path: str,
         expected_size: int,
         expected_sha256: str,
+        mode: str = "create",
+        expected_version: str | None = None,
+        path_base: str | None = None,
     ) -> dict[str, Any]:
+        """启动上传：校验归属、解析 base(cwd)、授权与存在性后建 session。"""
         subject = get_current_subject()
         workspace = workspace_mgr.get_workspace(subject, workspace_id)
         project_id = workspace.get("project_id", "")
-        project = state.get_project(project_id)
-        if project is None:
-            raise CatError(ErrorCode.PROJECT_NOT_FOUND, "Project not found")
-        project_root = project.get("root_path", "")
-        if not project_root:
-            raise CatError(ErrorCode.INTERNAL_ERROR, "Project root not configured")
+        project_root = _project_root_of(project_id)
         return _begin_upload(
             state=state,
             workspace_mgr=workspace_mgr,
@@ -654,6 +1061,9 @@ def _register_cat_chunked_io_tools(
             path=path,
             expected_size=expected_size,
             expected_sha256=expected_sha256,
+            mode=mode,
+            expected_version=expected_version,
+            base=_resolve_base(path_base, workspace),
         )
 
     @cat_tool(
@@ -661,8 +1071,9 @@ def _register_cat_chunked_io_tools(
         name="cat_upload_chunk",
         description=(
             "上传单个数据块。需提供 upload_id、块序号、base64 编码数据和块 SHA-256。"
-            "每块最大 10MB。支持重复上传（已有块只更新临时文件不重复计数）。"
+            "每块最大 10MB。支持重复上传（已有块只更新临时文件不重复计数）。需要 write 权限。"
         ),
+        destructive=True,
     )
     async def upload_chunk_handler(
         upload_id: str,
@@ -670,6 +1081,7 @@ def _register_cat_chunked_io_tools(
         data_base64: str,
         chunk_sha256: str,
     ) -> dict[str, Any]:
+        """上传数据块。"""
         subject = get_current_subject()
         return _upload_chunk(
             state=state,
@@ -685,13 +1097,16 @@ def _register_cat_chunked_io_tools(
         name="cat_finish_upload",
         description=(
             "完成分块上传。组装所有块、计算总 SHA-256 验证后原子提交到目标文件。"
-            "成功后清理临时块文件。支持 request_id 实现幂等性。"
+            "replace 模式在锁内校验 expected_version。成功后清理临时块文件。"
+            "支持 request_id 实现幂等性。需要 write 权限。"
         ),
+        destructive=True,
     )
     async def finish_upload_handler(
         upload_id: str,
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        """完成上传并原子提交。"""
         subject = get_current_subject()
         return _finish_upload(
             state=state,
@@ -699,6 +1114,7 @@ def _register_cat_chunked_io_tools(
             subject=subject,
             upload_id=upload_id,
             request_id=request_id,
+            workspace_mgr=workspace_mgr,
         )
 
     @cat_tool(
@@ -709,6 +1125,7 @@ def _register_cat_chunked_io_tools(
     async def abort_upload_handler(
         upload_id: str,
     ) -> dict[str, Any]:
+        """中止上传（仅会话所属主体）。"""
         subject = get_current_subject()
         return _abort_upload(
             state=state,
@@ -721,7 +1138,7 @@ def _register_cat_chunked_io_tools(
         name="cat_read_chunk",
         description=(
             "分块读取文件指定片段。支持文本和 base64 两种模式。"
-            "适用于大文件的分段读取和二进制文件读取。每块最大 10MB。只读。"
+            "适用于大文件的分段读取和二进制文件读取。每块最大 10MB。只读，需要 read 权限。"
         ),
         read_only=True,
     )
@@ -732,16 +1149,13 @@ def _register_cat_chunked_io_tools(
         size: int = 65536,
         mode: str = "text",
         encoding: str = "utf-8",
+        path_base: str | None = None,
     ) -> dict[str, Any]:
+        """分块读取：read 授权 + 敏感检查 + base=cwd。"""
         subject = get_current_subject()
         workspace = workspace_mgr.get_workspace(subject, workspace_id)
         project_id = workspace.get("project_id", "")
-        project = state.get_project(project_id)
-        if project is None:
-            raise CatError(ErrorCode.PROJECT_NOT_FOUND, "Project not found")
-        project_root = project.get("root_path", "")
-        if not project_root:
-            raise CatError(ErrorCode.INTERNAL_ERROR, "Project root not configured")
+        project_root = _project_root_of(project_id)
         return _read_chunk(
             state=state,
             workspace_mgr=workspace_mgr,
@@ -753,4 +1167,7 @@ def _register_cat_chunked_io_tools(
             size=size,
             mode=mode,
             encoding=encoding,
+            project_id=project_id,
+            base=_resolve_base(path_base, workspace),
         )
+

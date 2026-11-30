@@ -619,4 +619,34 @@ def create_app(
             "continuing without it"
         )
 
-    return app
+    # ------------------------------------------------------------------
+    # /health 存活探针（容器 / 编排健康检查用）
+    # ------------------------------------------------------------------
+    # 最外层拦截：无需鉴权，仅对 GET/HEAD /health 返回固定 "ok"，
+    # 不读取任何状态、不泄露版本/配置等信息；其余请求原样透传。
+    # 依据: CAT-34
+    _wrapped_app = app
+
+    async def app_with_health(scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope.get("path") == "/health"
+            and scope.get("method") in ("GET", "HEAD")
+        ):
+            body = b"" if scope["method"] == "HEAD" else b"ok"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [
+                        (b"content-type", b"text/plain; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode()),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+        await _wrapped_app(scope, receive, send)
+
+    return app_with_health  # type: ignore[return-value]

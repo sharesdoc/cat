@@ -141,12 +141,13 @@ class AtomicWriter:
     def prepare_write(
         self,
         file_path: str,
-        content: bytes,
+        content: bytes | None,
         *,
         workspace: dict[str, Any] | None = None,
         request_id: str | None = None,
         subject: str | None = None,
         expected_version: str | None = None,
+        content_files: list[str] | None = None,
     ) -> CommitContext:
         """准备一次原子写入：创建操作记录 + 写入临时文件。
 
@@ -162,11 +163,13 @@ class AtomicWriter:
 
         Args:
             file_path: 目标文件工程相对路径（如 ``"src/main.py"``）。
-            content: 要写入的字节内容。
+            content: 要写入的字节内容；提供 *content_files* 时可为 ``None``。
             workspace: 工作空间字典（含 ``id``, ``subject`` 等）。
             request_id: 请求标识（用于关联操作记录）。
             subject: 主体标识（未通过 workspace 提供时使用）。
             expected_version: replace 模式预期版本哈希。锁内校验，消除 TOCTOU。
+            content_files: 按序拼接作为内容的文件路径列表（流式读入，避免整体载入内存，
+                供分块上传 finish 使用）；与 *content* 二选一，给定时优先。
 
         Returns:
             :class:`CommitContext`，包含临时文件路径和操作 ID。
@@ -179,7 +182,7 @@ class AtomicWriter:
         ws_id: str = ""
         req_id: str = request_id or ""
         if workspace:
-            ws_id = workspace.get("id", "")
+            ws_id = workspace.get("workspace_id") or workspace.get("id", "")
             if not subj:
                 subj = workspace.get("subject", "")
             if not req_id:
@@ -187,12 +190,50 @@ class AtomicWriter:
 
         lock_ctx = self._lock_mgr.acquire_write_lock(subj, [file_path], timeout=30.0)
 
+        # 持锁后任何异常（版本冲突、路径不安全、磁盘满等）都必须释放锁，
+        # 否则同路径后续写入会一直等到锁超时
+        try:
+            return self._prepare_write_locked(
+                file_path, content, lock_ctx, subj, ws_id, req_id, expected_version,
+                content_files,
+            )
+        except BaseException:
+            self._lock_mgr.release_write_lock(lock_ctx.lock_id)
+            raise
+
+    def _prepare_write_locked(
+        self,
+        file_path: str,
+        content: bytes | None,
+        lock_ctx: Any,
+        subj: str,
+        ws_id: str,
+        req_id: str,
+        expected_version: str | None,
+        content_files: list[str] | None = None,
+    ) -> CommitContext:
+        """:meth:`prepare_write` 的持锁部分；成功时锁交给返回的 ctx，由 commit/abort 释放。"""
         # 0.5 锁内版本校验（消除 TOCTOU 窗口）
         if expected_version is not None:
             self._lock_mgr.check_version(file_path, expected_version, self._resolver)
 
         # 计算内容哈希（内容已知，可提前计算）
-        file_hash = hashlib.sha256(content).hexdigest()
+        if content_files:
+            h = hashlib.sha256()
+            try:
+                for cf in content_files:
+                    with open(cf, "rb") as fh:
+                        while True:
+                            buf = fh.read(_READ_CHUNK_SIZE)
+                            if not buf:
+                                break
+                            h.update(buf)
+            except OSError as exc:
+                raise CatError(ErrorCode.OPERATION_FAILED, f"Cannot read content file: {exc}")
+            file_hash = h.hexdigest()
+        else:
+            content = content or b""
+            file_hash = hashlib.sha256(content).hexdigest()
 
         # 获取文件基名（用于 request_id，与 recover 的 _extract_target_path 一致）
         with self._resolver.resolve(file_path) as rp_name:
@@ -209,10 +250,12 @@ class AtomicWriter:
             # 2. 检查目标是否已存在（用于备份）
             target_exists = False
             existing_hash: str | None = None
+            old_mode: int | None = None  # 旧文件权限位，覆盖写时沿用
             try:
                 st = os.stat(target_name, dir_fd=dir_fd, follow_symlinks=False)
                 if stat_module.S_ISREG(st.st_mode):
                     target_exists = True
+                    old_mode = st.st_mode & 0o7777
                     old_fd = os.open(
                         target_name,
                         os.O_RDONLY | os.O_NOFOLLOW,
@@ -253,53 +296,87 @@ class AtomicWriter:
                         f"Cannot create temp file in {resolved_path}: {exc}",
                     )
 
-            # 4. 写入内容并 fsync
+            # 4-6 阶段任何异常（含备份阶段）都必须清理已创建的临时文件，避免遗留 .cat_partial
             try:
-                written = 0
-                while written < len(content):
-                    n = os.write(temp_fd, content[written:])
-                    if n == 0:
-                        raise CatError(
-                            ErrorCode.OPERATION_FAILED,
-                            "Short write to temp file",
-                        )
-                    written += n
-                os.fsync(temp_fd)
-            except OSError as exc:
+                # 4. 写入内容并 fsync
+                try:
+                    if content_files:
+                        for cf in content_files:
+                            with open(cf, "rb") as fh:
+                                while True:
+                                    buf = fh.read(_READ_CHUNK_SIZE)
+                                    if not buf:
+                                        break
+                                    view = memoryview(buf)
+                                    while view:
+                                        n = os.write(temp_fd, view)
+                                        if n == 0:
+                                            raise CatError(
+                                                ErrorCode.OPERATION_FAILED,
+                                                "Short write to temp file",
+                                            )
+                                        view = view[n:]
+                    else:
+                        written = 0
+                        while written < len(content):
+                            n = os.write(temp_fd, content[written:])
+                            if n == 0:
+                                raise CatError(
+                                    ErrorCode.OPERATION_FAILED,
+                                    "Short write to temp file",
+                                )
+                            written += n
+                    # 覆盖写保留旧文件权限位（rename 前 fchmod，避免权限被重置为 0o644&~umask）
+                    if old_mode is not None:
+                        os.fchmod(temp_fd, old_mode)
+                    os.fsync(temp_fd)
+                except OSError as exc:
+                    os.close(temp_fd)
+                    _cleanup_temp(dir_fd, temp_name)
+                    raise CatError(
+                        ErrorCode.OPERATION_FAILED,
+                        f"Write to temp file failed: {exc}",
+                    )
+
                 os.close(temp_fd)
+
+                # 5. 暂存 temp 绝对路径
+                parent_dir = PurePosixPath(resolved_path).parent
+                temp_abs = os.path.normpath(
+                    os.path.join(self._project_root, parent_dir.as_posix(), temp_name)
+                )
+
+                # 6. 备份旧文件（在 dir_fd 有效时执行）
+                backup_path: str | None = None
+                if target_exists:
+                    backup_path = self._backup_file(
+                        file_path, dir_fd=dir_fd, target_name=target_name,
+                    )
+            except BaseException:
                 _cleanup_temp(dir_fd, temp_name)
-                raise CatError(
-                    ErrorCode.OPERATION_FAILED,
-                    f"Write to temp file failed: {exc}",
-                )
-
-            os.close(temp_fd)
-
-            # 5. 暂存 temp 绝对路径
-            parent_dir = PurePosixPath(resolved_path).parent
-            temp_abs = os.path.normpath(
-                os.path.join(self._project_root, parent_dir.as_posix(), temp_name)
-            )
-
-            # 6. 备份旧文件（在 dir_fd 有效时执行）
-            backup_path: str | None = None
-            if target_exists:
-                backup_path = self._backup_file(
-                    file_path, dir_fd=dir_fd, target_name=target_name,
-                )
+                raise
 
         # 7. 创建数据库操作记录（幂等）
-        op, is_new = self._state.create_operation_idempotent(
-            subject=subj,
-            workspace_id=ws_id,
-            request_id=req_id or file_basename,
-            path=file_path,
-            input_digest=file_hash,
-        )
+        # 未显式提供 request_id 时生成唯一 id（前缀为目标基名，供崩溃恢复按基名匹配）；
+        # 否则同名文件的第二次写入会因 request_id 相同而被误判为 REQUEST_ID_CONFLICT。
+        eff_req_id = req_id or f"{file_basename}{_AUTO_REQ_SEP}{secrets.token_hex(6)}"
+        try:
+            op, is_new = self._state.create_operation_idempotent(
+                subject=subj,
+                workspace_id=ws_id,
+                request_id=eff_req_id,
+                path=file_path,
+                input_digest=file_hash,
+            )
+        except BaseException:
+            # 记录创建失败（如 REQUEST_ID_CONFLICT）：清理已写入的临时文件，避免残留
+            _cleanup_temp_path(temp_abs)
+            raise
         if not is_new:
             existing_status = op.get("status", "")
-            if existing_status in ("committed", "failed"):
-                # 最终态：清理本次创建的临时文件和锁，返回已有结果
+            if existing_status == "committed":
+                # 已提交：清理本次创建的临时文件和锁，返回已有结果
+                # （failed 记录不会命中：create_operation_idempotent 视其为新请求）
                 _cleanup_temp_path(temp_abs)
                 self._lock_mgr.release_write_lock(lock_ctx.lock_id)
                 return CommitContext(
@@ -307,7 +384,7 @@ class AtomicWriter:
                     target_path=file_path,
                     temp_path=temp_abs,
                     backup_path=backup_path,
-                    status=CommitStatus.COMMITTED if existing_status == "committed" else CommitStatus.ABORTED,
+                    status=CommitStatus.COMMITTED,
                     file_hash=file_hash,
                 )
             # prepared / in_doubt → 保留锁和临时文件，让调用方继续 commit
@@ -322,6 +399,19 @@ class AtomicWriter:
             )
 
         operation_id = op["id"] if op else ""
+
+        # 8. 登记 revision：before_blob_ref 为 .cat_backup 内的相对名（新建文件无旧版本则为 None），
+        #    使 cat_list_changes / cat_restore_file 能拿到真实 revision_id
+        if operation_id:
+            try:
+                self._state.create_revision(
+                    operation_id,
+                    before_blob_ref=os.path.basename(backup_path) if backup_path else None,
+                    after_hash=file_hash,
+                )
+            except BaseException:
+                _cleanup_temp_path(temp_abs)
+                raise
 
         return CommitContext(
             operation_id=operation_id,
@@ -380,15 +470,17 @@ class AtomicWriter:
                     exc,
                 )
 
-        # 5. 更新操作状态
+        # 5. 更新操作状态；6. 无论状态更新是否抛异常都必须释放写入锁，
+        #    否则同路径后续写入会一直等到锁超时
         ctx.status = CommitStatus.COMMITTED
-        if ctx.operation_id:
-            self._state.update_operation_status(ctx.operation_id, "committed")
-
-        # 6. 释放写入锁
-        if ctx._lock_ctx is not None:
-            self._lock_mgr.release_write_lock(ctx._lock_ctx.lock_id)
-            ctx._lock_ctx = None
+        try:
+            if ctx.operation_id:
+                self._state.update_operation_status(ctx.operation_id, "committed")
+        finally:
+            if ctx._lock_ctx is not None:
+                lock_id = ctx._lock_ctx.lock_id
+                ctx._lock_ctx = None
+                self._lock_mgr.release_write_lock(lock_id)
 
     def abort_write(self, ctx: CommitContext) -> None:
         """中止写入：清理临时文件 + 更新状态为 ABORTED。
@@ -420,15 +512,16 @@ class AtomicWriter:
             # 目录结构可能已被删除，通过绝对路径尝试
             _cleanup_temp_path(ctx.temp_path)
 
-        # 2. 更新操作状态
+        # 2. 更新操作状态；3. 无论状态更新是否抛异常都释放写入锁
         ctx.status = CommitStatus.ABORTED
-        if ctx.operation_id:
-            self._state.update_operation_status(ctx.operation_id, "failed")
-
-        # 3. 释放写入锁
-        if ctx._lock_ctx is not None:
-            self._lock_mgr.release_write_lock(ctx._lock_ctx.lock_id)
-            ctx._lock_ctx = None
+        try:
+            if ctx.operation_id:
+                self._state.update_operation_status(ctx.operation_id, "failed")
+        finally:
+            if ctx._lock_ctx is not None:
+                lock_id = ctx._lock_ctx.lock_id
+                ctx._lock_ctx = None
+                self._lock_mgr.release_write_lock(lock_id)
 
     def recover(self, startup: bool = True) -> list[dict[str, Any]]:
         """崩溃恢复：扫描遗留临时文件，按哈希和操作记录恢复。
@@ -477,8 +570,10 @@ class AtomicWriter:
                 })
                 continue
 
-            # 查询是否有匹配的操作记录
-            ops = self._state.get_operation(target_rel)
+            # 查询是否有匹配的操作记录（显式 request_id=基名，或自动生成的 "基名#随机"）
+            ops = self._state.get_operation(target_rel) or self._find_auto_operation(
+                target_rel,
+            )
             if ops is None:
                 # 无操作记录 → 孤儿临时文件，直接清理
                 logger.info("Recovery: cleaning orphan temp file %s", abs_path)
@@ -541,6 +636,26 @@ class AtomicWriter:
     # ------------------------------------------------------------------
     # 内部方法
     # ------------------------------------------------------------------
+
+    def _find_auto_operation(self, target_basename: str) -> dict[str, Any] | None:
+        """按自动生成的 request_id 前缀（``基名#``）查找最近一条操作记录。
+
+        Args:
+            target_basename: 目标文件基名。
+
+        Returns:
+            操作记录字典；不存在时 ``None``。
+        """
+        pattern = (
+            target_basename.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            + _AUTO_REQ_SEP + "%"
+        )
+        row = self._state.get_connection().execute(
+            "SELECT * FROM operations WHERE request_id LIKE ? ESCAPE '\\' "
+            "ORDER BY started_at DESC LIMIT 1",
+            (pattern,),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def _backup_file(
         self,
@@ -689,6 +804,10 @@ def get_all_atomic_writers() -> list[AtomicWriter]:
 # ---------------------------------------------------------------------------
 # 内部辅助函数
 # ---------------------------------------------------------------------------
+
+
+# 自动生成 request_id 的分隔符（"基名#随机串"）
+_AUTO_REQ_SEP = "#"
 
 
 def _make_temp_name(target_basename: str) -> str:

@@ -62,15 +62,19 @@ class TextSearcher:
         project_root: 工程根目录绝对路径。
         sensitive_checker: 可选敏感文件检查器。为 ``None`` 时用模块级
             :func:`~cat_mcp.fs.sensitive.is_sensitive`。
+        access: 可选读授权判定器（路径前缀授权）。传入后起始路径必须可读，
+            遍历时无读授权的文件被跳过（不读取、不返回、不计数）。
     """
 
     def __init__(
         self,
         project_root: str,
         sensitive_checker: SensitiveFileChecker | None = None,
+        access: Any = None,
     ) -> None:
         self._resolver = SecurePathResolver(project_root)
         self._sensitive_checker = sensitive_checker
+        self._access = access
 
     # ------------------------------------------------------------------
     # 公共接口
@@ -141,6 +145,9 @@ class TextSearcher:
                 ErrorCode.PATH_OUT_OF_BOUNDS,
                 f"Search path escapes project root: {path}",
             )
+        # 授权：起始路径必须可读（resolve 之前，防存在性探测）
+        if self._access is not None:
+            self._access.require(search_rel)
 
         # --- 编译匹配函数 ---
         if mode == "regex":
@@ -186,6 +193,8 @@ class TextSearcher:
         is_single_file = False
         try:
             with self._resolver.resolve(search_rel, base=base) as rp:
+                if self._access is not None:
+                    self._access.require(rp.resolved_path)
                 st = rp.stat(follow_symlinks=False)
                 if not stat_module.S_ISDIR(st.st_mode):
                     is_single_file = True
@@ -200,6 +209,10 @@ class TextSearcher:
                     search_root_rel = rp.resolved_path
         except CatError:
             raise
+
+        # 搜索根（目录或文件）本身落在敏感路径（如 .git）内时直接拒绝
+        if search_root_rel not in ("", "."):
+            self._check_sensitive(search_root_rel)
 
         # --- 搜索状态 ---
         matches: list[dict[str, Any]] = []
@@ -268,11 +281,17 @@ class TextSearcher:
                     if not _match_glob(file_rel, filename, compiled_inc, compiled_exc):
                         continue
 
+                    # 读授权：无权文件直接跳过（不读取、不返回、不计数）
+                    if self._access is not None and not self._access.allowed(file_rel):
+                        continue
+
                     # 敏感文件检查（跳过而非报错，避免泄露文件存在性）
                     try:
                         self._check_sensitive(file_rel)
-                    except CatError:
-                        continue
+                    except CatError as exc:
+                        if exc.error_code == ErrorCode.FORBIDDEN:
+                            continue
+                        raise  # 检查器未初始化等：不得静默跳过/放行
 
                     file_abs = os.path.join(self._resolver.project_root, file_rel)
                     self._search_file_at(
@@ -418,6 +437,7 @@ class TextSearcher:
 
         Raises:
             CatError (FORBIDDEN): 敏感文件。
+            CatError (INTERNAL_ERROR): 敏感文件检查器未初始化（fail closed）。
         """
         sensitive = False
         if self._sensitive_checker is not None:
@@ -426,8 +446,13 @@ class TextSearcher:
             try:
                 sensitive = _is_sensitive_fn(resolved_path)
             except RuntimeError:
-                logger.warning(
-                    "SensitiveFileChecker not initialised — sensitive file check skipped"
+                # fail closed：检查器未初始化时不放行，直接报错
+                logger.error(
+                    "SensitiveFileChecker not initialised — refusing to search"
+                )
+                raise CatError(
+                    ErrorCode.INTERNAL_ERROR,
+                    "Sensitive file checker not initialised",
                 )
 
         if sensitive:
@@ -604,8 +629,8 @@ def _register_cat_search_text(
         # 确定基准路径
         base = _resolve_base(path_base, workspace)
 
-        # 确定搜索起始路径（默认 CWD）
-        search_path = path if path is not None else workspace.get("cwd", ".")
+        # 确定搜索起始路径（默认 CWD：base 已是 CWD，故起点取 "."，避免 cwd 被拼两次）
+        search_path = path if path is not None else "."
 
         # 默认参数
         if case_sensitive is None:
@@ -621,22 +646,34 @@ def _register_cat_search_text(
         timeout_seconds = float(quota.max_search_seconds)
 
         # 创建 TextSearcher 并执行搜索（传入 checker 确保敏感文件检查生效）
-        searcher = TextSearcher(root_path, sensitive_checker=get_checker())
-        result = searcher.search(
-            query=query,
-            mode=mode,
-            path=search_path,
-            base=base,
-            case_sensitive=case_sensitive,
-            include=include,
-            exclude=exclude,
-            context_lines=context_lines,
-            max_results=max_results,
-            timeout_seconds=timeout_seconds,
-            cursor=cursor,
-        )
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited
 
-        return result
+        searcher = TextSearcher(
+            root_path, sensitive_checker=get_checker(),
+            access=ReadAccess(subject, project_id),
+        )
+        # 审计 success/denied/failure（路径为规范化的搜索起点；bytes 为返回匹配上下文字节数）
+        return run_read_audited(
+            action="search", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=search_path, base=base,
+            fn=lambda: searcher.search(
+                query=query,
+                mode=mode,
+                path=search_path,
+                base=base,
+                case_sensitive=case_sensitive,
+                include=include,
+                exclude=exclude,
+                context_lines=context_lines,
+                max_results=max_results,
+                timeout_seconds=timeout_seconds,
+                cursor=cursor,
+            ),
+            bytes_of=lambda r: sum(
+                len(m.get("context", "").encode("utf-8", "replace"))
+                for m in r.get("matches", [])
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------

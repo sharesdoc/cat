@@ -234,6 +234,8 @@ class DirectoryLister:
         resolver: 已初始化的 :class:`SecurePathResolver`。
         sensitive_checker: 已初始化的 :class:`SensitiveFileChecker`。
         gitignore: 可选的 ``.gitignore`` 规则。默认从工程根自动加载。
+        access: 可选读授权判定器（路径前缀授权）。传入后：目标目录必须可读，
+            且每个结果条目（含 child_count 的计数）只包含主体有读授权的路径。
     """
 
     def __init__(
@@ -241,9 +243,11 @@ class DirectoryLister:
         resolver: SecurePathResolver,
         sensitive_checker: SensitiveFileChecker,
         gitignore: pathspec.PathSpec | None = None,
+        access: Any = None,
     ) -> None:
         self._resolver = resolver
         self._sensitive_checker = sensitive_checker
+        self._access = access
 
         if gitignore is not None:
             self._gitignore = gitignore
@@ -305,9 +309,20 @@ class DirectoryLister:
                 f"limit must be between 1 and 200, got {limit}",
             )
 
-        # 2. 安全解析目标路径
+        # 2. 授权：resolve 之前先按规范化输入路径校验，防存在性探测
+        if self._access is not None:
+            self._access.require_input(path, path_base)
+
+        # 3. 安全解析目标路径
         resolved = self._resolver.resolve(path, base=path_base)
         try:
+            if self._access is not None:
+                self._access.require(resolved.resolved_path)
+            # 目标目录本身落在敏感路径（如 .git 内部）时拒绝，而非返回空列表
+            if resolved.resolved_path not in ("", ".") and self._sensitive_checker.is_sensitive(
+                resolved.resolved_path
+            ):
+                raise CatError(ErrorCode.FORBIDDEN, "Access to sensitive path is denied")
             return self._do_list(
                 resolved=resolved,
                 depth=depth,
@@ -504,6 +519,10 @@ class DirectoryLister:
                 if self._sensitive_checker.is_sensitive(rel_path):
                     continue
 
+                # 3a. 读授权：条目本身无权则不返回（子目录仍可能有更深的授权前缀，
+                #     故下面照常递归，但无权的目录条目本身不入结果）
+                entry_allowed = self._access is None or self._access.allowed(rel_path)
+
                 # 4. stat 信息（不跟随 symlink）
                 try:
                     st = entry.stat(follow_symlinks=False)
@@ -518,7 +537,7 @@ class DirectoryLister:
                 is_dir_entry = stat_module.S_ISDIR(st.st_mode)
 
                 # 6. include/exclude 过滤：检查当前条目是否应包含在输出中
-                include_this = True
+                include_this = entry_allowed
                 if include_fn is not None and not include_fn(name):
                     include_this = False
                 if exclude_fn is not None and exclude_fn(name):
@@ -526,7 +545,7 @@ class DirectoryLister:
 
                 # 7. 计算子条目数（仅对目录且还有更深层时）
                 child_count = 0
-                if is_dir_entry:
+                if is_dir_entry and entry_allowed:
                     child_count = self._count_children_filtered(
                         dir_fd, name, rel_path,
                     )
@@ -597,6 +616,8 @@ class DirectoryLister:
                     if self._gitignore.match_file(erel):
                         continue
                     if self._sensitive_checker.is_sensitive(erel):
+                        continue
+                    if self._access is not None and not self._access.allowed(erel):
                         continue
                     count += 1
         except OSError:
@@ -711,16 +732,24 @@ def _register_cat_directory_tools(
         # 6. 获取 SensitiveFileChecker
         sensitive_checker = get_checker()
 
-        # 7. 创建 DirectoryLister
-        lister = DirectoryLister(resolver, sensitive_checker)
+        # 7. 创建 DirectoryLister（带路径前缀读授权）
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited
 
-        # 8. 执行目录遍历
-        return lister.list_directory(
-            path=path,
-            path_base=path_base,
-            depth=depth or 1,
-            cursor=cursor,
-            limit=limit or 50,
-            include=include,
-            exclude=exclude,
+        lister = DirectoryLister(
+            resolver, sensitive_checker, access=ReadAccess(subject, project_id)
+        )
+
+        # 8. 执行目录遍历；审计 success/denied/failure
+        return run_read_audited(
+            action="list", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=path, base=path_base,
+            fn=lambda: lister.list_directory(
+                path=path,
+                path_base=path_base,
+                depth=depth or 1,
+                cursor=cursor,
+                limit=limit or 50,
+                include=include,
+                exclude=exclude,
+            ),
         )

@@ -135,6 +135,48 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
+CONFIG_SUBJECT = "*config*"
+"""配置文件 ``[[projects]] access`` 写入的通配主体：对所有已认证主体生效。"""
+
+
+def parse_scopes(raw: str | None) -> set[str]:
+    """解析 grant 的 scopes 串，逗号与空白均可作分隔符。
+
+    Args:
+        raw: 如 ``"read write"`` 或 ``"read,write"``。
+
+    Returns:
+        动作集合（空串返回空集合）。
+    """
+    return set((raw or "").replace(",", " ").split())
+
+
+def validate_allowed_prefixes(raw: str) -> None:
+    """校验授权前缀串（逗号分隔），拒绝易误解的退化写法。
+
+    语义：``"/"`` 或空 = 整个工程；``"."`` = 仅工程根本身；其余为目录前缀。
+    ``"//"``、``"/."``、``"./"`` 等折叠后等价于根、却不是 ``"/"`` 的写法
+    容易被误以为是“整个工程”，因此拒绝。
+
+    Raises:
+        ValueError: 前缀为退化写法或含 ``..`` 越界。
+    """
+    import posixpath
+
+    for part in (raw or "").split(","):
+        p = part.strip()
+        if p in ("", "/", "."):
+            continue
+        norm = posixpath.normpath(p.lstrip("/") or ".")
+        if norm == ".":
+            raise ValueError(
+                f"degenerate allowed prefix {p!r}: use '/' for the whole project "
+                "or '.' for the project root only"
+            )
+        if norm == ".." or norm.startswith("../"):
+            raise ValueError(f"allowed prefix {p!r} escapes the project root")
+
+
 class StateManager:
     """SQLite-backed persistent state manager.
 
@@ -284,6 +326,7 @@ class StateManager:
                 now,
             ),
         )
+        self._conn.commit()
         return self.get_project(id)  # type: ignore[return-value]
 
     def get_project(self, id: str) -> dict[str, Any] | None:
@@ -354,6 +397,7 @@ class StateManager:
             f"UPDATE projects SET {', '.join(fields)} WHERE id = ?",
             params,
         )
+        self._conn.commit()
         return self.get_project(id)
 
     # ------------------------------------------------------------------
@@ -373,6 +417,7 @@ class StateManager:
         Returns the inserted row as a dict.
         """
         # 依据: Task-R-20261126012656439-P0
+        validate_allowed_prefixes(allowed_prefixes)
         gid = _generate_id()
         now = _now()
         self._conn.execute(
@@ -382,20 +427,33 @@ class StateManager:
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (gid, subject, project_id, scopes, allowed_prefixes, expires_at, now),
         )
-        return self.get_grants(subject, project_id)[-1]
+        self._conn.commit()
+        return self.get_grants(subject, project_id, include_config=False)[-1]
 
     def get_grants(
-        self, subject: str, project_id: str
+        self, subject: str, project_id: str, include_config: bool = True
     ) -> list[dict[str, Any]]:
-        """Return all non-expired grants for a subject + project pair."""
+        """Return all non-expired grants for a subject + project pair.
+
+        Args:
+            subject: 主体标识。
+            project_id: 工程标识。
+            include_config: 为 ``True``（默认）时，同时返回配置文件
+                ``[[projects]] access`` 写入的通配主体 :data:`CONFIG_SUBJECT`
+                授权——配置授权对所有已认证主体生效。
+        """
         # 依据: Task-R-20261126012656439-P0
         now = _now()
+        subjects = [subject]
+        if include_config and subject != CONFIG_SUBJECT:
+            subjects.append(CONFIG_SUBJECT)
+        marks = ",".join("?" for _ in subjects)
         rows = self._conn.execute(
             "SELECT * FROM grants "
-            "WHERE subject = ? AND project_id = ? "
+            f"WHERE subject IN ({marks}) AND project_id = ? "
             "  AND (expires_at IS NULL OR expires_at > ?) "
             "ORDER BY created_at",
-            (subject, project_id, now),
+            (*subjects, project_id, now),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -408,6 +466,7 @@ class StateManager:
         cur = self._conn.execute(
             "DELETE FROM grants WHERE id = ?", (id,)
         )
+        self._conn.commit()
         return cur.rowcount > 0
 
     # ------------------------------------------------------------------
@@ -436,6 +495,7 @@ class StateManager:
             "VALUES (?, ?, ?, ?, 1, ?, ?, 'active', ?)",
             (wid, subject, project_id, cwd, project_generation, expires_at, now),
         )
+        self._conn.commit()
         return self.get_workspace(wid)  # type: ignore[return-value]
 
     def get_workspace(self, id: str) -> dict[str, Any] | None:
@@ -465,6 +525,7 @@ class StateManager:
             "WHERE id = ? AND cwd_version = ? AND status = 'active'",
             (cwd, id, expected_cwd_version),
         )
+        self._conn.commit()
         if cur.rowcount == 0:
             return None
         return self.get_workspace(id)
@@ -479,6 +540,7 @@ class StateManager:
             "UPDATE workspaces SET status = 'closed' WHERE id = ? AND status = 'active'",
             (id,),
         )
+        self._conn.commit()
         return cur.rowcount > 0
 
     # ------------------------------------------------------------------
@@ -507,6 +569,7 @@ class StateManager:
             "VALUES (?, ?, ?, ?, ?, ?, 'prepared', ?)",
             (oid, subject, workspace_id, request_id, input_digest, path, now),
         )
+        self._conn.commit()
         return self.get_operation(request_id)  # type: ignore[return-value]
 
     def update_operation_status(self, id: str, status: str) -> bool:
@@ -529,15 +592,38 @@ class StateManager:
                 "UPDATE operations SET status = ? WHERE id = ?",
                 (status, id),
             )
+        self._conn.commit()
         return cur.rowcount > 0
 
-    def get_operation(self, request_id: str) -> dict[str, Any] | None:
-        """Retrieve an operation by *request_id*, or return *None*."""
+    def get_operation(
+        self,
+        request_id: str,
+        subject: str | None = None,
+        workspace_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Retrieve the latest operation by *request_id*, or return *None*.
+
+        Args:
+            request_id: 请求标识。
+            subject: 给定时仅匹配该主体发起的操作（幂等作用域，避免跨主体泄露）。
+            workspace_id: 给定时进一步限定到该工作空间所属工程
+                （同工程下的其它工作空间也算同一作用域）。
+        """
         # 依据: Task-R-20261126012656439-P0
-        row = self._conn.execute(
-            "SELECT * FROM operations WHERE request_id = ? ORDER BY started_at DESC LIMIT 1",
-            (request_id,),
-        ).fetchone()
+        sql = "SELECT * FROM operations WHERE request_id = ?"
+        params: list[Any] = [request_id]
+        if subject is not None:
+            sql += " AND subject = ?"
+            params.append(subject)
+            if workspace_id is not None:
+                sql += (
+                    " AND (workspace_id = ? OR workspace_id IN ("
+                    "SELECT id FROM workspaces WHERE project_id = "
+                    "(SELECT project_id FROM workspaces WHERE id = ?)))"
+                )
+                params.extend([workspace_id, workspace_id])
+        sql += " ORDER BY started_at DESC, rowid DESC LIMIT 1"
+        row = self._conn.execute(sql, params).fetchone()
         return _row_to_dict(row)
 
     def get_operation_by_id(self, operation_id: str) -> dict[str, Any] | None:
@@ -566,9 +652,11 @@ class StateManager:
     ) -> tuple[dict[str, Any], bool]:
         """Create an operation idempotently.
 
-        Checks if an operation with the same *request_id* already exists and
-        is in a terminal or committed state (``prepared``, ``committed``,
-        ``failed``, or ``in_doubt``).  If one exists:
+        Checks if an operation with the same *request_id* **of the same
+        subject and project** already exists in state ``prepared``,
+        ``committed`` or ``in_doubt``.  (``failed`` operations and other
+        subjects' operations are ignored and treated as a new request.)  If
+        one exists:
 
         * **input_digest matches** — return ``(existing, False)`` (idempotent
           replay, no new row created).
@@ -604,12 +692,16 @@ class StateManager:
         # 使用显式事务防止 SELECT → INSERT 之间的竞态
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            existing = self.get_operation(request_id)
+            # 作用域 = (subject, 工程)：他人的同名 request_id 视为新请求，
+            # 既不复用其 operation_id，也不因其 digest 不同而报冲突（不泄露存在性）。
+            # 已 failed 的记录不可复用（否则重试会得到假成功），同样视为新请求，
+            # 由下面的 INSERT 新建一条操作记录重新真正写入。
+            existing = self.get_operation(request_id, subject, workspace_id)
             if existing is not None and existing.get("status") in (
-                "prepared", "committed", "failed", "in_doubt",
+                "prepared", "committed", "in_doubt",
             ):
                 existing_digest = existing.get("input_digest")
-                if existing_digest == input_digest:
+                if existing_digest == input_digest and existing.get("path") == path:
                     self._conn.execute("COMMIT")
                     return existing, False
                 self._conn.execute("COMMIT")
@@ -634,7 +726,8 @@ class StateManager:
             )
             self._conn.execute("COMMIT")
         except CatError:
-            self._conn.execute("COMMIT")  # COMMIT before re-raising CatError
+            # 冲突分支在 raise 前已 COMMIT，此处不可重复 COMMIT（否则抛 sqlite 错误
+            # 并被上层当作 INTERNAL_ERROR）
             raise
         except Exception:
             self._conn.execute("ROLLBACK")
@@ -665,6 +758,7 @@ class StateManager:
             "VALUES (?, ?, ?, ?, ?, ?)",
             (rid, operation_id, before_blob_ref, after_hash, mode, expires_at),
         )
+        self._conn.commit()
         return dict(
             self._conn.execute(
                 "SELECT * FROM revisions WHERE id = ?", (rid,)
@@ -721,6 +815,7 @@ class StateManager:
                 ts,
             ),
         )
+        self._conn.commit()
         return dict(
             self._conn.execute(
                 "SELECT * FROM audit_log WHERE event_id = ?", (event_id,)
@@ -789,6 +884,7 @@ class StateManager:
                 expected_size, expected_sha256, now, expires_at,
             ),
         )
+        self._conn.commit()
         row = self._conn.execute(
             "SELECT * FROM upload_sessions WHERE upload_id = ?", (upload_id,)
         ).fetchone()
@@ -822,6 +918,7 @@ class StateManager:
                 "UPDATE upload_sessions SET status = ? WHERE upload_id = ?",
                 (status, upload_id),
             )
+        self._conn.commit()
         return cur.rowcount > 0
 
     def increment_upload_chunks(
@@ -835,7 +932,30 @@ class StateManager:
             "WHERE upload_id = ? AND status = 'active'",
             (size_bytes, upload_id),
         )
+        self._conn.commit()
         return cur.rowcount > 0
+
+    def adjust_upload_received(self, upload_id: str, delta_bytes: int) -> bool:
+        """Adjust ``total_received`` by *delta_bytes* without changing chunk_count.
+
+        Used when an existing chunk is re-sent with a different size.
+        """
+        cur = self._conn.execute(
+            "UPDATE upload_sessions SET total_received = total_received + ? "
+            "WHERE upload_id = ? AND status = 'active'",
+            (delta_bytes, upload_id),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def count_active_uploads(self, subject: str) -> int:
+        """Return number of active upload sessions owned by *subject*."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM upload_sessions "
+            "WHERE subject = ? AND status = 'active'",
+            (subject,),
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def record_upload_chunk(
         self,
@@ -855,6 +975,7 @@ class StateManager:
             "VALUES (?, ?, ?, ?, ?)",
             (upload_id, chunk_index, chunk_sha256, temp_path, now),
         )
+        self._conn.commit()
         row = self._conn.execute(
             "SELECT * FROM upload_chunks "
             "WHERE upload_id = ? AND chunk_index = ?",
@@ -879,6 +1000,7 @@ class StateManager:
         cur = self._conn.execute(
             "DELETE FROM upload_sessions WHERE upload_id = ?", (upload_id,)
         )
+        self._conn.commit()
         return cur.rowcount > 0
 
     def expire_stale_uploads(

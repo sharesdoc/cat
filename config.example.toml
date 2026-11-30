@@ -12,6 +12,11 @@ issuer = "https://identity.example.com"
 audience = "cat"
 require_auth = true
 
+# access：对所有已认证主体生效的动作集合（read/write/delete/restore/audit/...），
+#   未列出的动作一律拒绝；audit 授权者可查询审计日志，且只能看到自己有 read 权的路径行。
+# 路径前缀语义（grant 的 allowed_prefixes，逗号分隔）："/" 或空 = 整个工程；
+#   "." = 仅工程根本身；"src" = src 目录及子路径。"//"、"/."、"./" 等退化写法会被拒绝。
+# 整个 .git 目录对文件类工具一律拒绝（cat_git_* 只读工具不受影响）。
 [[projects]]
 id = "demo-app"
 root = "/srv/cat/projects/demo-app"

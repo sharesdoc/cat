@@ -1,19 +1,19 @@
 # Cat MCP Server — 生产部署配置
 #
 # 安全约束：
-# - 仅暴露 443（HTTPS），反向代理 Caddy 处理 TLS
-# - 后端 Cat 进程监听 127.0.0.1:9100（私有）
-# - 专用非 root 用户运行
-# - 只读根文件系统
-# - 仅挂载授权的工程目录
-# - 无 Docker socket
+# - 仅 Caddy 对外发布 80/443，后端 cat-mcp 不发布任何端口
+# - 后端在容器内绑定 0.0.0.0:8765（见 config.toml 的 [server].listen），
+#   仅可经 internal 网络访问（internal: true，容器无法出网/被外部直连）
+# - 专用非 root 用户、只读根文件系统、丢弃全部 capabilities
+# - 工程目录按需只读/读写挂载；无 Docker socket
 # 依据: CAT-34
 #
 # 使用方式：
-#   docker compose up -d
-#   第一次使用前配置 Caddy 的 TLS 证书和 config.yaml
-
-version: "3.9"
+#   1. cp config.example.toml config.toml，并修改：
+#        [server] listen = "0.0.0.0:8765"   # 容器内必须 0.0.0.0，否则 Caddy 无法访问
+#        [server] public_url / [auth] issuer / [[projects]] root 为容器内路径
+#   2. 修改 Caddyfile 中的域名
+#   3. docker compose up -d
 
 services:
   cat-mcp:
@@ -24,61 +24,46 @@ services:
     container_name: cat-mcp
     restart: unless-stopped
 
-    # 安全：专用非 root 用户
     user: "1001:1001"
-
-    # 安全：只读根文件系统 + 最小权限
     read_only: true
     tmpfs:
       - /tmp:mode=1777,size=64M
 
-    # 安全：最小 Linux capabilities
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-      - seccomp=unconfined  # Python 需要 seccomp 非限制
 
-    # 挂载持久化数据和受管工程
     volumes:
-      # 持久化 SQLite 状态数据库
+      # 持久化 SQLite 状态库
       - cat-data:/var/lib/cat:rw
-      # 受管的工程目录（按需调整挂载点）
-      # - /srv/cat/projects:/srv/cat/projects:ro
-      # 配置文件
-      - ./config.yaml:/etc/cat/config.yaml:ro
+      # TOML 配置（只读）
+      - ./config.toml:/etc/cat/config.toml:ro
+      # 受管工程目录示例：只读工程用 :ro；允许写入的工程去掉 :ro，
+      # 且宿主目录属主需对 UID 1001 可写。config.toml 中 root 须写容器内路径。
+      # - /srv/cat/projects/demo-lib:/srv/cat/projects/demo-lib:ro
+      # - /srv/cat/projects/demo-app:/srv/cat/projects/demo-app
 
-    # 环境变量
-    environment:
-      - CAT_HOST=127.0.0.1
-      - CAT_PORT=9100
-      - CAT_DB=/var/lib/cat/state.db
-      - CAT_CONFIG=/etc/cat/config.yaml
-      - CAT_AUTH_ENABLED=true
+    # 注意：不使用 ports，后端不发布到宿主机
+    networks:
+      - internal
 
-    # 健康检查
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/health')"]
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
 
-    # 后端只监听本地回环（不直接暴露）
-    # 通过反向代理（Caddy/Nginx）暴露 443
-    ports:
-      - "127.0.0.1:9100:9100"
-
-    # 资源限制
     deploy:
       resources:
         limits:
           cpus: "2"
           memory: "512M"
 
-  # 反向代理 — Caddy（自动 TLS）
+  # 反向代理 — Caddy（自动 TLS，仅做 TLS 终止与转发，鉴权由 Cat 后端完成）
   caddy:
-    image: caddy:alpine
+    image: caddy:2-alpine
     container_name: cat-caddy
     restart: unless-stopped
     ports:
@@ -94,6 +79,16 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
+    networks:
+      - internal
+      - edge
+
+networks:
+  # 仅 cat-mcp 与 caddy 互通，不可出网
+  internal:
+    internal: true
+  # Caddy 对外（申请证书、接收公网请求）
+  edge:
 
 volumes:
   cat-data:

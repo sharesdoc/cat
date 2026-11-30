@@ -18,6 +18,29 @@ from cat_mcp.state import StateManager
 logger = logging.getLogger(__name__)
 
 
+# 被视为"拒绝"（而非一般失败）的错误码：鉴权/授权/敏感文件/路径越界
+_DENIED_CODES = frozenset({
+    ErrorCode.FORBIDDEN,
+    ErrorCode.UNAUTHORIZED,
+    ErrorCode.PATH_OUT_OF_BOUNDS,
+    ErrorCode.UNSAFE_PATH,
+})
+
+
+def audit_outcome_for(exc: BaseException) -> str:
+    """把异常映射为审计 outcome。
+
+    Args:
+        exc: 捕获到的异常。
+
+    Returns:
+        ``"denied"``（CatError 且为鉴权/授权/敏感/越界类错误）或 ``"failure"``。
+    """
+    if isinstance(exc, CatError) and exc.error_code in _DENIED_CODES:
+        return "denied"
+    return "failure"
+
+
 # ---------------------------------------------------------------------------
 # AuditLogger
 # ---------------------------------------------------------------------------
@@ -207,16 +230,28 @@ def _register_cat_audit_tools(server: Any, audit_logger: AuditLogger) -> None:
                 "project_id is required for audit query",
             )
 
-        # 校验主体是否有 audit 权限
+        # 校验主体在该工程上是否有 audit 授权（工程级入口，不看路径前缀）
         checker = get_access_checker()
-        checker.check(current_subject, project_id, ".", "audit")
+        if not checker.has_any_grant(current_subject, project_id, "audit"):
+            raise CatError(
+                ErrorCode.FORBIDDEN,
+                "Not authorized to query audit log",
+            )
 
         # 如果客户端未指定 subject，强制限定为当前主体
         if subject is None:
             subject = current_subject
 
-        return audit_logger.query(
+        # 按调用者可见路径过滤：无 read 权的路径行不返回。
+        # 先取上限 1000 行再过滤，最后截断到 limit。
+        rows = audit_logger.query(
             subject=subject,
             project_id=project_id,
-            limit=limit,
+            limit=1000,
         )
+        visible: list[dict[str, Any]] = []
+        for row in rows:
+            rpath = row.get("canonical_relative_path") or "."
+            if checker.check(current_subject, project_id, rpath, "read"):
+                visible.append(row)
+        return visible[: max(1, min(limit, 1000))]

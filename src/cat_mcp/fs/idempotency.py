@@ -65,13 +65,17 @@ class IdempotencyChecker:
         )
         return op["id"], is_new
 
-    def get_operation_result(self, request_id: str) -> dict[str, Any]:
+    def get_operation_result(
+        self, request_id: str, subject: str | None = None,
+    ) -> dict[str, Any]:
         """查询操作结果。
 
         按 ``request_id`` 查询操作记录，返回操作状态和全部字段。
 
         Args:
             request_id: 请求标识。
+            subject: 可选的当前主体；给定时仅允许查询自己发起的操作，
+                他人的操作按"未找到"处理（不泄露存在性）。
 
         Returns:
             操作记录字典。
@@ -80,7 +84,8 @@ class IdempotencyChecker:
             CatError: ``OPERATION_FAILED`` — 未找到对应操作。
         """
         # 依据: CAT-19
-        op = self._state.get_operation(request_id)
+        # 先按 subject 过滤再取最新，避免他人同名 request_id 的较新记录遮蔽自己的操作
+        op = self._state.get_operation(request_id, subject)
         if op is None:
             raise CatError(
                 ErrorCode.OPERATION_FAILED,

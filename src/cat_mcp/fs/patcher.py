@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import logging
 import os
 import re
@@ -93,8 +94,10 @@ def _register_cat_patch_tools(
             path_base = "cwd"
         base = _resolve_base(path_base, workspace)
 
+        slot_acquired = False
         try:
             check_concurrency(subject)
+            slot_acquired = True
 
             if cwd_version is not None:
                 from cat_mcp.fs.lock import get_lock_manager
@@ -166,13 +169,18 @@ def _register_cat_patch_tools(
             atomic_writer = get_atomic_writer(project_root)
             content_bytes = new_content.encode("utf-8")
 
+            # 未传 expected_version 时以读到内容的哈希作为期望版本，防止读-写之间丢更新
+            effective_version = expected_version or hashlib.sha256(
+                file_content.encode("utf-8"),
+            ).hexdigest()
+
             ctx = atomic_writer.prepare_write(
                 file_path=resolved_path,
                 content=content_bytes,
                 workspace=workspace,
                 request_id=request_id,
                 subject=subject,
-                expected_version=expected_version,
+                expected_version=effective_version,
             )
 
             if ctx.status == CommitStatus.PREPARED:
@@ -201,17 +209,20 @@ def _register_cat_patch_tools(
 
             return {"diff": diff_text, "changed_lines": changed_lines, "version": ctx.file_hash}
 
-        except Exception:
+        except Exception as exc:
+            # 操作记录由 AtomicWriter 创建；按 (request_id, subject, workspace) 查出真实 operation_id
             if request_id:
                 try:
-                    state.update_operation_status(request_id, "failed")
+                    _op = state.get_operation(request_id, subject, workspace_id)
+                    if _op and _op.get("status") == "prepared":
+                        state.update_operation_status(_op["id"], "failed")
                 except Exception:
                     logger.warning("Failed to update operation status")
             try:
-                from cat_mcp.fs.audit import get_audit_logger
+                from cat_mcp.fs.audit import audit_outcome_for, get_audit_logger
                 get_audit_logger().log(
                     subject=subject, project_id=project_id,
-                    action="write.patch", outcome="failure",
+                    action="write.patch", outcome=audit_outcome_for(exc),
                     path=path, workspace_id=workspace_id,
                     correlation_id=request_id,
                 )
@@ -219,7 +230,8 @@ def _register_cat_patch_tools(
                 logger.warning("Failed to log audit failure for patch")
             raise
         finally:
-            get_quota_manager().release_concurrency(subject)
+            if slot_acquired:
+                get_quota_manager().release_concurrency(subject)
 
 
 # ---------------------------------------------------------------------------

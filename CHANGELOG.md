@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified error code enumeration and error response structure.
 - Test harness with pytest and import verification tests.
 - CI workflow (GitHub Actions) with Python 3.12/3.13, Ruff linting, and pytest.
-- Community documentation: README, CONTRIBUTING, SECURITY, CHANGELOG, NOTICE.
+- Community documentation: README, CONTRIBUTING, SECURITY, CHANGELOG, THIRD_PARTY_NOTICES.
 - Configuration example derived from system design specification.
 
 #### 认证与授权
@@ -59,8 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 统一配额与有界工具执行
 
 #### 部署与运维
-- 多阶段 Docker 构建（distroless 运行时）
-- Docker Compose 部署（Caddy 反向代理，自动 TLS）
+- 多阶段 Docker 构建（python:3.12-slim 运行时，非 root 用户）
+- Docker Compose 部署（Caddy 反向代理，自动 TLS；后端仅在 internal 网络内可达）
+- 无鉴权 `/health` 存活探针（仅返回 ok）
 - 原生安装/升级/回滚/卸载脚本
 - systemd 服务定义
 - 性能基准测试工具（合成十万文件）

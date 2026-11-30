@@ -15,10 +15,11 @@
 from __future__ import annotations
 
 import logging
+import posixpath
 from datetime import datetime, timezone
 from typing import Any
 
-from cat_mcp.state import StateManager
+from cat_mcp.state import StateManager, parse_scopes
 
 logger = logging.getLogger(__name__)
 
@@ -118,10 +119,15 @@ class AccessChecker:
             set(oauth_scopes) if oauth_scopes is not None else None
         )
 
+        # 规范化请求路径（折叠 "." / ".."）；越界或非法则 norm_path 为 None
+        norm_path: str | None = posixpath.normpath(path or ".")
+        if norm_path == ".." or norm_path.startswith("../"):
+            norm_path = None
+
         # 逐 grant 校验
         for grant in grants:
             # 5. action 在 grant scopes 内
-            grant_scopes: set[str] = set(grant.get("scopes", "read").split())
+            grant_scopes: set[str] = parse_scopes(grant.get("scopes", "read"))
             if action not in grant_scopes:
                 continue
 
@@ -129,17 +135,57 @@ class AccessChecker:
             if oauth_scope_set is not None and action not in oauth_scope_set:
                 continue
 
-            # 7. 路径前缀校验（精确边界匹配，防止 /src 匹配 /src-evil）
+            # 7. 路径前缀校验：先折叠 ".."，再按路径段匹配（src 不匹配 src-evil），
+            #    越出工程根的路径一律拒绝。
+            if norm_path is None:
+                return False
             allowed_raw: str = grant.get("allowed_prefixes", "/")
             for prefix in allowed_raw.split(","):
-                prefix_stripped = prefix.strip()
-                # "/" 作为前缀表示匹配整个工程
-                if prefix_stripped == "/":
+                raw_prefix = prefix.strip()
+                # 仅 "/"（或空）表示整个工程；"." 不是通配
+                if raw_prefix in ("", "/"):
                     return True
-                if path == prefix_stripped or path.startswith(prefix_stripped + "/"):
+                prefix_norm = posixpath.normpath(raw_prefix.lstrip("/") or ".")
+                # "." 只精确匹配工程根路径本身，不匹配任何子路径
+                if prefix_norm == ".":
+                    if norm_path == ".":
+                        return True
+                    continue
+                if prefix_norm == ".." or prefix_norm.startswith("../"):
+                    continue
+                if norm_path == prefix_norm or norm_path.startswith(prefix_norm + "/"):
                     return True
 
         # deny-by-default
+        return False
+
+    def has_any_grant(self, subject: str, project_id: str, action: str) -> bool:
+        """*subject* 在 *project_id* 上是否有任一含 *action* 的有效 grant（不看路径前缀）。
+
+        用于“开/取工作区”“列工程根”等工程级入口：部分目录授权的用户
+        （如 allowed_prefixes="b"）无需再带 "." 前缀；具体路径仍由 :meth:`check` 逐条判定。
+
+        Args:
+            subject: 已认证的主体标识。
+            project_id: 工程标识。
+            action: 请求的动作（见 :data:`ACTIONS`）。
+
+        Returns:
+            存在满足工程启用、grant scopes 含 action、OAuth scope 允许的 grant 时为 ``True``。
+        """
+        if action not in ACTIONS:
+            return False
+        project = self._state.get_project(project_id)
+        if project is None or not project.get("enabled", 1):
+            return False
+        from cat_mcp.projects import get_current_auth_scopes
+
+        oauth_scopes = get_current_auth_scopes()
+        if oauth_scopes is not None and action not in set(oauth_scopes):
+            return False
+        for grant in self._state.get_grants(subject, project_id):
+            if action in parse_scopes(grant.get("scopes", "read")):
+                return True
         return False
 
     def check_workspace(
@@ -198,8 +244,7 @@ class AccessChecker:
                 return False
             # 动作必须在 grant scopes 内
             for grant in grants:
-                grant_scopes: str = grant.get("scopes", "")
-                if action in grant_scopes.split(","):
+                if action in parse_scopes(grant.get("scopes", "")):
                     break
             else:
                 return False

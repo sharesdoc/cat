@@ -7,16 +7,31 @@ After=network.target
 Type=simple
 User=cat
 Group=cat
-ExecStart=/usr/local/bin/cat-mcp --config /etc/cat/cat.yaml
+# 路径与 install 脚本一致：/usr/local/bin/cat-mcp 与 /etc/cat/config.toml（TOML）
+ExecStart=/usr/local/bin/cat-mcp --config /etc/cat/config.toml
 WorkingDirectory=/opt/cat-mcp
 
-# 安全
+# 安全加固
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 PrivateTmp=yes
-ProtectSystem=full
+PrivateDevices=yes
+ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/cat /etc/cat
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+# ProtectSystem=strict 使整个文件系统只读，仅以下路径可写：
+#   /var/lib/cat  SQLite 状态库
+# /etc/cat 保持只读（配置不应被服务进程修改）。
+# 若 config.toml 中某个 [[projects]] 允许写入（access 含 "write"），
+# 须在此追加该工程目录，例如：
+#   ReadWritePaths=/var/lib/cat /srv/cat/projects/demo-app
+# 只读工程无需列出（ProtectSystem=strict 下默认可读）。
+ReadWritePaths=/var/lib/cat
 
 # 日志
 StandardOutput=journal

@@ -10,6 +10,7 @@ ASGI application via Uvicorn using the Streamable HTTP transport.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 import uvicorn
@@ -68,6 +69,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to configuration file (default: config.toml in search paths)",
     )
     parser.add_argument(
+        "--db-path",
+        type=str,
+        default=None,
+        help=(
+            "Path to the SQLite state database "
+            "(default: $CAT_DB_PATH, else /var/lib/cat/state.db)"
+        ),
+    )
+    parser.add_argument(
         "--version",
         "-V",
         action="store_true",
@@ -112,7 +122,13 @@ def main(argv: list[str] | None = None) -> int:
     # 依据: Task-R-20261126012656436-P0
     from cat_mcp.server import create_app
 
-    app = create_app(config)
+    # 状态库路径：--db-path > 环境变量 CAT_DB_PATH > 默认 /var/lib/cat/state.db
+    # 非 root / 非 Linux 安装时由 install 生成的启动脚本传入 prefix 下的路径
+    db_path = args.db_path or os.environ.get("CAT_DB_PATH")
+    if db_path:
+        app = create_app(config, db_path=db_path)
+    else:
+        app = create_app(config)
     # 支持 IPv6 地址（如 [::1]:8765）
     # 依据: Task-R-20261126012656436-P0
     listen = config.server.listen

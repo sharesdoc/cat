@@ -20,30 +20,31 @@ RESULTS_DIR="$SCRIPT_DIR/.cat-benchmark/results"
 # 默认参数
 FILE_COUNT=100000
 DEPTH=8
+LEVELS=4
 QUICK=false
 GENERATE_ONLY=false
 
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-    cat <<'HELP'
-用法: ./benchmark [选项]
-
-Cat MCP 性能基准测试。生成合成工程并测试核心操作性能。
-
-选项：
-  --quick              快速模式（1 万文件，3 层目录）
-  --generate-only      仅生成合成工程，不运行基准测试
-  --dir=PATH           指定合成工程目录（默认 .cat-benchmark/project）
-  --help               显示本帮助
-
-环境变量：
-  CAT_MCP_CONFIG       Cat MCP 配置路径（如不使用默认配置）
-  CAT_MCP_PORT         Cat MCP 端口（默认 9100）
-
-基准目标（服务端响应时间，非端到端）：
-  目录列表 P95  < 500ms  （暖态）
-  64KiB 读取    < 300ms  （服务端）
-  全文搜索      < 10s     （或明确超时）
-HELP
+    # 用 printf 而非 heredoc：macOS 自带 bash 3.2 处理含中文的长 heredoc 会卡死
+    printf '%s\n' \
+        '用法: ./benchmark [选项]' \
+        '' \
+        'Cat MCP 性能基准测试。生成合成工程并测试核心操作性能。' \
+        '' \
+        '选项：' \
+        '  --quick              快速模式（1 万文件，3 层叶目录）' \
+        '  --generate-only      仅生成合成工程，不运行基准测试' \
+        '  --dir=PATH           指定基准根目录，合成工程生成在 PATH/project（默认 .cat-benchmark，须在脚本目录、/tmp 或 $TMPDIR 下）' \
+        '  --help               显示本帮助' \
+        '' \
+        '说明：' \
+        '  基准会自举一个临时 cat-mcp 服务子进程（随机回环端口、临时配置与状态库），' \
+        '  无需预先提供端口或配置；结束后自动退出。' \
+        '' \
+        '基准目标（服务端响应时间，非端到端）：' \
+        '  目录列表 P95  < 500ms  （暖态）' \
+        '  64KiB 读取    < 300ms  （服务端）' \
+        '  全文搜索      < 10s     （或明确超时）'
     exit 0
 fi
 
@@ -59,15 +60,19 @@ done
 if [ "$QUICK" = true ]; then
     FILE_COUNT=10000
     DEPTH=3
+    LEVELS=3
 fi
 
 # 路径安全检查：BENCH_DIR 必须在脚本目录或 /tmp 下
 # 防止通过 --dir= 参数进行路径注入或 Python 代码注入
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
 case "$BENCH_DIR" in
     "$SCRIPT_DIR"/*) ;;
     /tmp/*) ;;
+    "$TMP_BASE"/*) ;;
     *)
-        echo "错误: BENCH_DIR ($BENCH_DIR) 必须在脚本目录或 /tmp 下" >&2
+        echo "错误: BENCH_DIR ($BENCH_DIR) 必须在脚本目录、/tmp 或 \$TMPDIR 下" >&2
         exit 1
         ;;
 esac
@@ -85,7 +90,7 @@ mkdir -p "$RESULTS_DIR"
 echo "Cat MCP 性能基准测试"
 echo "========================================"
 echo "  文件数:  $FILE_COUNT"
-echo "  目录深度: $DEPTH"
+echo "  叶目录层数: $LEVELS"
 echo "  工程目录: $BENCH_DIR/project"
 echo "  结果目录: $RESULTS_DIR"
 echo ""
@@ -99,53 +104,9 @@ if [ -d "$PROJECT_DIR" ] && [ "$(find "$PROJECT_DIR" -type f 2>/dev/null | wc -l
 else
     mkdir -p "$PROJECT_DIR"
 
-    python3 -c "
-import os
-import random
-import string
-import sys
-
-root = '$PROJECT_DIR'
-count = $FILE_COUNT
-depth = $DEPTH
-
-# 生成文件路径列表
-paths = set()
-dirs = set()
-random.seed(42)
-
-# 首先生成目录结构
-for i in range(count):
-    # 随机深度 1..depth
-    d = random.randint(1, depth)
-    parts = []
-    for j in range(d):
-        name = ''.join(random.choices(string.ascii_lowercase, k=8))
-        parts.append(name)
-    dir_path = os.path.join(root, *parts[:-1])
-    os.makedirs(dir_path, exist_ok=True)
-    dirs.add(dir_path)
-
-    # 文件名
-    fname = ''.join(random.choices(string.ascii_lowercase, k=10)) + '.txt'
-    fpath = os.path.join(dir_path, fname)
-    paths.add(fpath)
-
-# 写入文件（部分小文件、部分大文件）
-total_written = 0
-for fpath in sorted(paths):
-    # 90% 小文件（~1KB），10% 大文件（~10KB）
-    size = random.randint(500, 2000) if random.random() < 0.9 else random.randint(8000, 12000)
-    content = ''.join(random.choices(string.ascii_letters + string.digits + ' \\n', k=size))
-    with open(fpath, 'w') as f:
-        f.write(content)
-    total_written += 1
-
-    if total_written % 10000 == 0:
-        print(f'  ... {total_written}/{count}')
-
-print(f'  ✓ 已生成 {total_written} 个文件')
-"
+    # 确定性合成工程（固定目录扇出）；levels=4 → 1 万叶目录，levels=3 → 1 千叶目录
+    python3 "$SCRIPT_DIR/tests/bench_service.py" generate --dir "$PROJECT_DIR" \
+        --files "$FILE_COUNT" --levels "$LEVELS"
 fi
 
 # 统计
@@ -315,6 +276,12 @@ with open('$RESULT_FILE', 'w') as f:
 print(f'  结果已保存: $RESULT_FILE')
 "
 
+# ---- 第2b步: 经 MCP 协议实测（自举真实服务子进程，loopback，非直接文件系统调用） ----
+SERVICE_RESULT="$RESULTS_DIR/service-$TIMESTAMP.json"
+echo "[2b/3] 自举服务并经 MCP 协议实测..."
+python3 "$SCRIPT_DIR/tests/bench_service.py" run --dir "$PROJECT_DIR" --out "$SERVICE_RESULT" >/dev/null
+echo "  MCP 实测结果: $SERVICE_RESULT"
+
 # ---- 第3步: 生成报告 ----
 echo "[3/3] 生成基准报告..."
 REPORT_FILE="$RESULTS_DIR/report-$TIMESTAMP.md"
@@ -344,7 +311,7 @@ lines.append('')
 lines.append('## 基准结果')
 lines.append('')
 lines.append('| 基准 | P50 | P95 | 样本数 | 设计目标 |')
-lines.append('|---|---|---|---|');
+lines.append('|---|---|---|---|---|')
 
 for name, b in bench.items():
     labels = {

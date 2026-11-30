@@ -58,9 +58,9 @@ _DEFAULT_DENY_PATTERNS: list[str] = [
     "id_dsa",
     "id_ecdsa",
     "id_ed25519",
-    # Git 内部配置
-    ".git/config",
-    ".git/credentials",
+    # 整个 .git 目录（含 .git 本身，任意层级）：fs 工具一律拒绝；
+    # git 只读工具 cat_git_* 走自己的内部路径，不受影响
+    ".git",
     ".git-credentials",
     # 生产配置
     "config/secrets.*",

@@ -42,11 +42,13 @@ def _list_changes(
     offset: int = 0,
     *,
     project_root: str = "",
+    access: Any = None,
 ) -> dict[str, Any]:
     """查询修改历史记录。
 
     从 operations 和 audit_log 表中查询指定路径或项目的修改历史。
-    敏感文件路径在返回前过滤。
+    敏感文件路径与主体无读授权的路径在返回前过滤，``total`` / ``has_more``
+    只统计可见条目。
 
     Args:
         state: StateManager 实例。
@@ -55,7 +57,8 @@ def _list_changes(
         project_id: 可选项目 ID 过滤。
         limit: 最大返回记录数。
         offset: 分页偏移量。
-        project_root: 项目根目录（用于敏感文件过滤）。
+        project_root: 项目根目录（保留参数；敏感检查使用工程相对路径）。
+        access: 可选读授权判定器（``ReadAccess``）；传入后按条目路径做前缀读授权过滤。
 
     Returns:
         包含历史记录列表的字典。
@@ -80,6 +83,9 @@ def _list_changes(
     params: list[Any] = [subject]
 
     if path is not None:
+        # 规范化为工程相对路径（与 operations.path 一致），并要求该路径可读
+        if access is not None:
+            path = access.require_input(path)
         conditions.append("path = ?")
         params.append(path)
     if project_id is not None:
@@ -88,36 +94,34 @@ def _list_changes(
 
     where = " AND ".join(conditions)
 
-    # 获取总数
-    count_row = conn.execute(
-        f"SELECT COUNT(*) FROM operations WHERE {where}",
-        params,
-    ).fetchone()
-    total = count_row[0] if count_row else 0
-
-    # 获取分页数据
+    # 取全部候选行（仅限该主体自己的操作），逐条做敏感/读授权过滤后再分页，
+    # 这样 total / has_more 不会把无权条目计入
     rows = conn.execute(
-        f"SELECT * FROM operations WHERE {where} "
-        "ORDER BY started_at DESC LIMIT ? OFFSET ?",
-        [*params, limit, offset],
+        f"SELECT * FROM operations WHERE {where} ORDER BY started_at DESC",
+        params,
     ).fetchall()
 
     from cat_mcp.fs.sensitive import is_sensitive as _check_sensitive
 
-    entries: list[dict[str, Any]] = []
+    visible: list[dict[str, Any]] = []
     for row in rows:
         entry = dict(row)
-        entry_path = entry.get("path", "")
-
-        # 过滤敏感文件的路径信息
-        if project_root and entry_path:
-            full_path = os.path.join(project_root, entry_path)
+        # operations.path 本身就是工程相对路径；敏感检查必须用相对路径，
+        # 否则工程根目录名含敏感词（如 secret/key）会误杀全部条目
+        entry_path = entry.get("path", "") or ""
+        if entry_path:
             try:
-                if _check_sensitive(full_path):
+                if _check_sensitive(entry_path):
                     continue
             except Exception:
                 continue
+        if access is not None and not access.allowed(entry_path or "."):
+            continue
+        visible.append(entry)
 
+    total = len(visible)
+    entries: list[dict[str, Any]] = []
+    for entry in visible[offset:offset + limit]:
         # 获取对应 revision
         rev = conn.execute(
             "SELECT * FROM revisions WHERE operation_id = ? ORDER BY id DESC LIMIT 1",
@@ -145,6 +149,7 @@ def _diff_file(
     revision_id: str | None = None,
     git_base: str | None = None,
     context_lines: int = _DEFAULT_CONTEXT_LINES,
+    access: Any = None,
 ) -> dict[str, Any]:
     """对比单文件的历史版本或 Git 基准差异。
 
@@ -160,6 +165,8 @@ def _diff_file(
         revision_id: revision ID（从 list_changes 获取）。
         git_base: Git 基准（如 HEAD~1，传 None 使用 Git diff）。
         context_lines: 差异上下文行数。
+        access: 可选读授权判定器（``ReadAccess``）；传入后目标路径（及 revision
+            对应的操作路径）必须有读授权。
 
     Returns:
         包含差异内容的字典。
@@ -180,6 +187,9 @@ def _diff_file(
         git_base = "HEAD"
 
     # 路径安全检查
+    # 授权：resolve 之前先按规范化输入路径校验，防存在性探测
+    if access is not None:
+        access.require_input(path)
     resolver = SecurePathResolver(project_root)
     try:
         resolved = resolver.resolve(path)
@@ -187,11 +197,17 @@ def _diff_file(
         raise
     except Exception as exc:
         raise CatError(ErrorCode.INVALID_PATH, f"Invalid path: {exc}")
+    # 只需要规范路径，立即释放 dir_fd
+    rel_path = resolved.resolved_path
+    resolved.close()
 
-    if _check_sensitive(resolved.resolved_path):
+    if access is not None:
+        access.require(rel_path)
+    if _check_sensitive(rel_path):
         raise CatError(ErrorCode.UNSAFE_PATH, f"Path {path!r} is sensitive")
 
-    current_path = resolved.resolved_path
+    # resolved_path 是工程相对路径，必须拼工程根（原先相对进程 cwd 判断会误报不存在）
+    current_path = os.path.join(project_root, rel_path)
     if not os.path.isfile(current_path):
         raise CatError(ErrorCode.FILE_NOT_FOUND, f"File {path!r} not found")
 
@@ -233,6 +249,9 @@ def _diff_file(
                 ErrorCode.FORBIDDEN,
                 "Revision does not belong to this subject",
             )
+        # revision 对应的操作路径同样需要读授权（防止借 revision 读到别的路径的备份）
+        if access is not None:
+            access.require(operation.get("path") or ".")
 
         # 获取历史内容（从 before_blob_ref 读取历史备份）
         # 备份文件路径：project_root/.cat_backup/<revision_id>
@@ -314,9 +333,9 @@ def _diff_file(
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "-U", str(context_lines),
+            f"-U{context_lines}",
             git_base,
-            "--", path,
+            "--", rel_path,
         ]
 
         result = _run_git(args, cwd=resolved_cwd)
@@ -420,14 +439,21 @@ def _register_cat_history_tools(
         if not project_root:
             raise CatError(ErrorCode.INTERNAL_ERROR, "Project root not configured")
 
-        return _list_changes(
-            state=state,
-            subject=subject,
-            path=path,
-            project_id=project_id,
-            limit=limit,
-            offset=offset,
-            project_root=project_root,
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited
+
+        return run_read_audited(
+            action="history", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=path, base=".",
+            fn=lambda: _list_changes(
+                state=state,
+                subject=subject,
+                path=path,
+                project_id=project_id,
+                limit=limit,
+                offset=offset,
+                project_root=project_root,
+                access=ReadAccess(subject, project_id),
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -471,12 +497,20 @@ def _register_cat_history_tools(
         if not project_root:
             raise CatError(ErrorCode.INTERNAL_ERROR, "Project root not configured")
 
-        return _diff_file(
-            state=state,
-            subject=subject,
-            project_root=project_root,
-            path=path,
-            revision_id=revision_id,
-            git_base=git_base,
-            context_lines=context_lines,
+        from cat_mcp.fs.reader import ReadAccess, run_read_audited
+
+        return run_read_audited(
+            action="diff", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=path, base=".",
+            fn=lambda: _diff_file(
+                state=state,
+                subject=subject,
+                project_root=project_root,
+                path=path,
+                revision_id=revision_id,
+                git_base=git_base,
+                context_lines=context_lines,
+                access=ReadAccess(subject, project_id),
+            ),
+            bytes_of=lambda r: sum(len(x.encode("utf-8", "replace")) for x in r.get("diff", [])),
         )

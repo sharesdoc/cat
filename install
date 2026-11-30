@@ -16,7 +16,6 @@ set -euo pipefail
 # ---- 默认值 ----
 VERSION="1.0.0"
 PYTHON="${PYTHON:-python3}"
-PIP="${PIP:-pip3}"
 
 # ---- 检测系统 ----
 OS="$(uname -s)"
@@ -30,27 +29,26 @@ fi
 
 # ---- 帮助 ----
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-    cat <<'HELP'
-用法: ./install [选项]
-
-安装 Cat MCP 服务器到系统。
-
-选项：
-  --prefix=PATH        指定安装前缀（Linux 默认 /opt/cat-mcp，macOS 默认 ~/.local/opt/cat-mcp）
-  --config=PATH        指定配置模板路径（默认 config.yaml 或 docker-compose.yml）
-  --unattended         非交互式安装
-  --no-service         不安装 systemd 服务
-  --help               显示本帮助
-
-环境变量：
-  PYTHON               Python 解释器路径（默认 python3）
-  PIP                  pip 路径（默认 pip3）
-
-示例：
-  ./install
-  ./install --prefix=/srv/cat
-  ./install --unattended --no-service
-HELP
+    # 用 printf 而非 heredoc：macOS 自带 bash 3.2 处理含中文的长 heredoc 会卡死
+    printf '%s\n' \
+        '用法: ./install [选项]' \
+        '' \
+        '安装 Cat MCP 服务器到系统。' \
+        '' \
+        '选项：' \
+        '  --prefix=PATH        指定安装前缀（Linux 默认 /opt/cat-mcp，macOS 默认 ~/.local/opt/cat-mcp）' \
+        '  --config=PATH        指定配置模板路径（默认 config.example.toml）' \
+        '  --unattended         非交互式安装' \
+        '  --no-service         不安装 systemd 服务' \
+        '  --help               显示本帮助' \
+        '' \
+        '环境变量：' \
+        '  PYTHON               Python 解释器路径（默认 python3）' \
+        '' \
+        '示例：' \
+        '  ./install' \
+        '  ./install --prefix=/srv/cat' \
+        '  ./install --unattended --no-service'
     exit 0
 fi
 
@@ -75,7 +73,8 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if [ -z "$PREFIX" ]; then
-    if [ "$OS" = "Linux" ]; then
+    # 仅 Linux 且 root 才使用系统路径 /opt；其余情况（含 macOS、非 root）落到用户目录
+    if [ "$OS" = "Linux" ] && [ "$(id -u)" = "0" ]; then
         PREFIX="/opt/cat-mcp"
     else
         PREFIX="$HOME/.local/opt/cat-mcp"
@@ -88,7 +87,8 @@ CONFIG_DIR="/etc/cat"
 DATA_DIR="/var/lib/cat"
 SERVICE_DIR="/etc/systemd/system"
 
-if [ "$OS" != "Linux" ]; then
+# 仅 Linux 且 root 使用系统路径与 systemd；非 Linux 或非 root 一律落到 prefix 下
+if [ "$OS" != "Linux" ] || [ "$(id -u)" != "0" ]; then
     CONFIG_DIR="$PREFIX/etc"
     DATA_DIR="$PREFIX/var"
     NO_SERVICE=true
@@ -112,7 +112,7 @@ PY_VER="$($PYTHON --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1)" || {
 if [ "$(echo "$PY_VER" | cut -d. -f1)" -lt 3 ] || \
    { [ "$(echo "$PY_VER" | cut -d. -f1)" -eq 3 ] && \
      [ "$(echo "$PY_VER" | cut -d. -f2)" -lt 12 ]; }; then
-    echo "错误: 需要 Python 3.12+（当前: $PY_VER）" >&2
+    echo "错误: 需要 Python 3.12+（当前: ${PY_VER}）" >&2
     exit 1
 fi
 echo "  Python $PY_VER — OK"
@@ -122,28 +122,26 @@ echo "[2/5] 创建目录..."
 mkdir -p "$PREFIX"
 mkdir -p "$PREFIX/bin"
 mkdir -p "$DATA_DIR"
-sudo mkdir -p "$CONFIG_DIR" 2>/dev/null && echo "  sudo 创建 $CONFIG_DIR" || mkdir -p "$CONFIG_DIR"
+mkdir -p "$CONFIG_DIR"
 
 # ---- 安装包 ----
 echo "[3/5] 安装 Cat MCP 包..."
 cd "$SCRIPT_DIR"
 
 # 推荐使用 uv（如果可用）
-if command -v uv &>/dev/null; then
-    echo "  使用 uv 安装..."
-    uv pip install --system -e . 2>/dev/null || \
-        uv pip install -e .
-else
-    echo "  使用 pip 安装..."
-    $PIP install --no-cache-dir -e .
-fi
+# 使用所选 Python 自带的 pip，确保装进同一个解释器环境（不依赖 uv/PATH 上的 pip3）
+echo "  使用 $PYTHON -m pip 安装..."
+"$PYTHON" -m pip install --no-cache-dir -e .
 
 # ---- 创建启动脚本（使用检测到的 PYTHON 路径） ----
 echo "[4/5] 创建启动脚本..."
+# 解析为绝对路径，避免运行时 PATH 不同导致用到别的 Python
+PYTHON_ABS="$(command -v "$PYTHON")"
 cat > "$PREFIX/bin/cat-mcp" <<SCRIPT
 #!/usr/bin/env bash
 set -euo pipefail
-exec $PYTHON -m cat_mcp "\$@"
+export CAT_DB_PATH="\${CAT_DB_PATH:-$DATA_DIR/state.db}"
+exec $PYTHON_ABS -m cat_mcp "\$@"
 SCRIPT
 chmod +x "$PREFIX/bin/cat-mcp"
 
@@ -154,13 +152,13 @@ fi
 
 # 复制配置示例（仅当未通过 --config 参数指定时使用默认路径）
 if [ -z "$CONFIG_SRC" ]; then
-    CONFIG_SRC="$SCRIPT_DIR/config.yaml"
+    CONFIG_SRC="$SCRIPT_DIR/config.example.toml"
 fi
 if [ -f "$CONFIG_SRC" ]; then
-    if [ ! -f "$CONFIG_DIR/cat.yaml" ]; then
+    if [ ! -f "$CONFIG_DIR/config.toml" ]; then
         mkdir -p "$CONFIG_DIR" 2>/dev/null
-        cp "$CONFIG_SRC" "$CONFIG_DIR/cat.yaml" 2>/dev/null || true
-        echo "  配置模板: $CONFIG_DIR/cat.yaml（请按需修改）"
+        cp "$CONFIG_SRC" "$CONFIG_DIR/config.toml" 2>/dev/null || true
+        echo "  配置模板: $CONFIG_DIR/config.toml（请按需修改）"
     else
         echo "  配置已存在，跳过复制"
     fi
@@ -201,11 +199,11 @@ echo "安装完成!"
 echo "========================================"
 echo "  版本:   v${VERSION}"
 echo "  路径:   $PREFIX"
-echo "  配置:   $CONFIG_DIR/cat.yaml"
+echo "  配置:   $CONFIG_DIR/config.toml"
 echo "  数据:   $DATA_DIR"
 echo ""
 echo "快速启动:"
-echo "  cat-mcp --config $CONFIG_DIR/cat.yaml"
+echo "  $PREFIX/bin/cat-mcp --config $CONFIG_DIR/config.toml"
 echo ""
 
 if [ "$OS" = "Linux" ] && [ "$NO_SERVICE" = false ]; then

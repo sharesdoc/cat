@@ -24,6 +24,15 @@ are listed below.
 - Used for: Data validation and schema definition (direct dependency)
 - Scope: Direct runtime dependency as declared in pyproject.toml
 
+### Uvicorn
+
+- Source: https://github.com/encode/uvicorn
+- License: BSD-3-Clause
+- SPDX: BSD-3-Clause
+- Copyright: (c) 2017-present, Encode OSS Ltd.
+- Used for: ASGI server that runs the Streamable HTTP app (direct dependency)
+- Scope: Direct runtime dependency as declared in pyproject.toml
+
 ## Development Dependencies
 
 ### pytest
@@ -181,8 +190,16 @@ Per pyproject.toml, the runtime direct dependencies of Cat and their licenses ar
 |---|---|---|
 | mcp (>=2.3.0rc1, <3.0.0) | MIT | MIT |
 | pydantic (>=2.0) | MIT | MIT |
+| uvicorn (>=0.31) | BSD-3-Clause | BSD-3-Clause |
 
-All direct dependencies use permissive (MIT) licenses compatible with Cat's MIT license.
+Development-only dependencies (dependency-group `dev`): pytest (>=8.0, MIT),
+pytest-asyncio (>=0.24, Apache-2.0), ruff (>=0.5, MIT).
+
+Transitive dependencies (for example starlette, pulled in via mcp) are
+installed with their own permissive licenses; consult the installed
+package metadata or `uv.lock` for the complete list.
+
+All direct dependencies use permissive licenses (MIT / BSD-3-Clause) compatible with Cat's MIT license.
 
 ---
 

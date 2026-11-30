@@ -27,6 +27,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import posixpath
 import stat as stat_module
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -226,14 +227,14 @@ class SecurePathResolver:
         target = _normalize(path, base)
 
         # 3. 检查越根
-        if target.startswith(".."):
+        if _escapes_root(target):
             raise CatError(
                 ErrorCode.PATH_OUT_OF_BOUNDS,
                 f"Path escapes project root: {path}",
             )
 
         # 4. 空路径或 "." 代表工程根本身
-        if not target or target == ".":
+        if target == ".":
             return self._resolve_root()
 
         # 5. 拆分组件，逐级安全打开
@@ -316,9 +317,9 @@ class SecurePathResolver:
                     # 关闭当前 fd（不再需要），前进到下一级
                     # 用 try/finally 保护 next_fd：即使 close 抛出 OSError
                     # 也不泄漏 next_fd
+                    # 含 root_fd 在内，离开当前目录时一律关闭（修复 root_fd 泄漏）
                     try:
-                        if current_fd != root_fd:
-                            os.close(current_fd)
+                        os.close(current_fd)
                     except OSError:
                         os.close(next_fd)
                         raise
@@ -330,13 +331,12 @@ class SecurePathResolver:
         except (CatError, Exception):
             # 异常时清理已打开的 fd；若 consumed=True 说明 current_fd
             # 已交给调用方由其负责关闭
+            # current_fd 始终是唯一仍持有的 fd（root_fd 在前进时已关闭）
             if not consumed:
-                if current_fd != root_fd:
-                    try:
-                        os.close(current_fd)
-                    except OSError:
-                        pass
-                os.close(root_fd)
+                try:
+                    os.close(current_fd)
+                except OSError:
+                    pass
             raise
 
     def resolve_parent(self, path: str, *, base: str = ".") -> ResolvedPath:
@@ -437,21 +437,19 @@ def _normalize(path: str, base: str = ".") -> str:
     Returns:
         规范化后的 POSIX 风格相对路径。
     """
-    # PurePosixPath 做 POSIX 语义路径拼接和规范化
-    # 注意：PurePosixPath 是跨平台的，这里故意用 POSIX 语义
-    if base == ".":
-        joined = PurePosixPath(path)
-    else:
-        joined = PurePosixPath(base, path)
+    # posixpath.normpath 真正折叠 "." 与 ".."（PurePosixPath 不折叠 ".."）。
+    # 结果：根内路径无 ".." 段；越界路径以 ".." 开头（"a/../../x" -> "../x"）；
+    # 工程根本身为 "."。调用方须用 _escapes_root() 判定越界。
+    joined = path if base == "." else f"{base}/{path}"
+    return posixpath.normpath(joined)
 
-    # 规范化：解析 . 和 ..
-    normalized = joined.as_posix()
 
-    # PurePosixPath("/").as_posix() == "/" —— 不应出现
-    # PurePosixPath("..").as_posix() == ".."
-    # PurePosixPath("a/../../b").as_posix() == "../b"
+def _escapes_root(normalized: str) -> bool:
+    """判断已规范化路径是否越出工程根（等于 ``..`` 或以 ``../`` 开头）。
 
-    return normalized
+    按路径段判断，因此 ``..foo`` 之类合法文件名不会被误判。
+    """
+    return normalized == ".." or normalized.startswith("../")
 
 
 def _check_not_symlink(

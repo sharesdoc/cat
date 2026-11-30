@@ -25,7 +25,7 @@ from typing import Any
 
 from cat_mcp.config import AppConfig
 from cat_mcp.errors import CatError, ErrorCode
-from cat_mcp.state import StateManager
+from cat_mcp.state import CONFIG_SUBJECT, StateManager, parse_scopes
 
 logger = logging.getLogger(__name__)
 
@@ -227,14 +227,19 @@ class ProjectRegistry:
                 )
 
             # Synchronise access scopes from configuration into grants.
-            # Uses a fixed pseudo-subject ("*config*") so operator-declared
-            # grants can be distinguished from runtime grants.
+            # Uses the wildcard pseudo-subject ("*config*"): operator-declared
+            # grants apply to every authenticated subject (StateManager.get_grants
+            # merges them in); scopes are space-separated like runtime grants.
             # 依据: Task-R-20261126012656440-P0
-            scopes = ",".join(entry.access) if entry.access else "read"
-            existing_grants = self._state.get_grants("*config*", entry.id)
-            if not existing_grants:
+            # An explicit empty ``access = []`` registers the project without
+            # any configuration-level grant (grants are then runtime-only).
+            scopes = " ".join(entry.access)
+            existing_grants = self._state.get_grants(
+                CONFIG_SUBJECT, entry.id, include_config=True
+            )
+            if scopes and not existing_grants:
                 self._state.create_grant(
-                    subject="*config*",
+                    subject=CONFIG_SUBJECT,
                     project_id=entry.id,
                     scopes=scopes,
                 )
@@ -297,7 +302,7 @@ class ProjectRegistry:
             # Collect unique scopes across all grants
             scopes: set[str] = set()
             for g in grants:
-                for s in g.get("scopes", "read").split():
+                for s in parse_scopes(g.get("scopes", "read")):
                     scopes.add(s)
 
             root_relative = _derive_root_relative(proj)

@@ -198,6 +198,203 @@ def _build_stat_entry_from_raw(
 
 
 # ---------------------------------------------------------------------------
+# 读授权与读审计（所有读类工具共用）
+# ---------------------------------------------------------------------------
+
+
+class ReadAccess:
+    """单次请求内的读授权判定器（主体 + 工程 + 路径前缀）。
+
+    封装 ``AccessChecker.check(subject, project_id, path, "read")``。
+    同一实例只应服务一次工具调用：实例内对同一路径的判定结果做请求内
+    记忆（避免遍历大目录时反复查库），不跨请求缓存，授权变更在下次调用即生效。
+
+    Args:
+        subject: 已认证主体。
+        project_id: 工程 ID。
+        checker: ``AccessChecker`` 实例；为 ``None`` 时取全局单例。
+    """
+
+    def __init__(self, subject: str, project_id: str, checker: Any = None) -> None:
+        if checker is None:
+            from cat_mcp.acl import get_access_checker
+
+            checker = get_access_checker()
+        self._checker = checker
+        self._subject = subject
+        self._project_id = project_id
+        self._memo: dict[str, bool] = {}
+
+    def allowed(self, rel_path: str) -> bool:
+        """判断主体是否可读工程相对路径 *rel_path*（工程根为 ``"."``）。
+
+        Args:
+            rel_path: 规范化的工程相对路径；末尾 ``/`` 会被去掉。
+
+        Returns:
+            有读授权返回 ``True``。
+        """
+        key = rel_path.rstrip("/") or "."
+        hit = self._memo.get(key)
+        if hit is None:
+            if key == ".":
+                # 工程根：任一读授权即可进入，根下条目另按前缀逐条过滤
+                hit = bool(
+                    self._checker.has_any_grant(self._subject, self._project_id, "read")
+                )
+            else:
+                hit = bool(
+                    self._checker.check(self._subject, self._project_id, key, "read")
+                )
+            self._memo[key] = hit
+        return hit
+
+    def require(self, rel_path: str) -> None:
+        """要求可读 *rel_path*，否则抛 ``FORBIDDEN``（不泄露拒绝原因）。
+
+        Raises:
+            CatError (FORBIDDEN): 无读授权。
+        """
+        if not self.allowed(rel_path):
+            raise CatError(ErrorCode.FORBIDDEN, "Not authorized to read this path")
+
+    def require_input(self, path: str, base: str = ".") -> str:
+        """在触碰文件系统之前，对用户输入路径做词法规范化并校验读授权。
+
+        先于 ``resolve`` 执行，避免未授权者靠“不存在/被拒”的差异探测文件是否存在；
+        ``resolve`` 之后调用方还应对 ``resolved_path`` 再 :meth:`require` 一次。
+
+        Args:
+            path: 用户路径。
+            base: 基准路径（CWD 或 ``"."``）。
+
+        Returns:
+            规范化后的工程相对路径。
+
+        Raises:
+            CatError: 路径格式非法（INVALID_PATH）、越界（PATH_OUT_OF_BOUNDS）
+                或无读授权（FORBIDDEN）。
+        """
+        from cat_mcp.fs.paths import _escapes_root, _normalize, _validate_path_format
+
+        _validate_path_format(path)
+        _validate_path_format(base)
+        target = _normalize(path, base)
+        if _escapes_root(target):
+            raise CatError(
+                ErrorCode.PATH_OUT_OF_BOUNDS, f"Path escapes project root: {path}"
+            )
+        self.require(target)
+        return target
+
+
+def canonical_audit_path(path: str | None, base: str = ".") -> str:
+    """把用户路径转成可入审计的工程相对规范路径；非法/越界/绝对路径返回空串。
+
+    Args:
+        path: 用户输入路径。
+        base: 基准路径。
+
+    Returns:
+        规范化相对路径或 ``""``。
+    """
+    if not path:
+        return ""
+    try:
+        from cat_mcp.fs.paths import _escapes_root, _normalize, _validate_path_format
+
+        _validate_path_format(path)
+        _validate_path_format(base)
+        target = _normalize(path, base)
+        return "" if _escapes_root(target) else target
+    except Exception:
+        return ""
+
+
+def log_read_audit(
+    subject: str,
+    project_id: str,
+    action: str,
+    outcome: str,
+    path: str = "",
+    workspace_id: str | None = None,
+    nbytes: int = 0,
+) -> None:
+    """写一条读类审计；审计自身失败只告警，不影响业务。
+
+    Args:
+        subject: 主体。
+        project_id: 工程 ID。
+        action: 动作名（如 ``read`` / ``list`` / ``search``）。
+        outcome: ``success`` / ``failure`` / ``denied``。
+        path: 工程相对规范路径（绝对路径会被置空）。
+        workspace_id: 工作空间 ID。
+        nbytes: 返回数据的字节数。
+    """
+    try:
+        from cat_mcp.fs.audit import get_audit_logger
+
+        get_audit_logger().log(
+            subject=subject,
+            project_id=project_id,
+            action=action,
+            outcome=outcome,
+            path="" if os.path.isabs(path) else path,
+            workspace_id=workspace_id,
+            bytes=nbytes,
+        )
+    except Exception:
+        logger.warning("Failed to log audit event for %s", action)
+
+
+def run_read_audited(
+    *,
+    action: str,
+    subject: str,
+    project_id: str,
+    workspace_id: str,
+    path: str | None,
+    base: str,
+    fn: Any,
+    path_of: Any = None,
+    bytes_of: Any = None,
+) -> Any:
+    """执行读操作 *fn* 并写审计：成功记 success，异常按类型记 denied/failure 后原样抛出。
+
+    Args:
+        action: 审计动作名。
+        subject: 主体。
+        project_id: 工程 ID。
+        workspace_id: 工作空间 ID。
+        path: 用户输入路径（用于失败时的规范路径推导）。
+        base: 基准路径。
+        fn: 无参可调用，执行真正的读取并返回结果。
+        path_of: 可选，``result -> 规范路径``；缺省用 ``path``+``base`` 规范化。
+        bytes_of: 可选，``result -> 返回字节数``。
+
+    Returns:
+        *fn* 的返回值。
+    """
+    from cat_mcp.fs.audit import audit_outcome_for
+
+    try:
+        result = fn()
+    except Exception as exc:
+        log_read_audit(
+            subject, project_id, action, audit_outcome_for(exc),
+            canonical_audit_path(path, base), workspace_id,
+        )
+        raise
+    try:
+        canon = path_of(result) if path_of else canonical_audit_path(path, base)
+        nbytes = bytes_of(result) if bytes_of else 0
+    except Exception:
+        canon, nbytes = canonical_audit_path(path, base), 0
+    log_read_audit(subject, project_id, action, "success", canon, workspace_id, nbytes)
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 文件读取与分析
 # ---------------------------------------------------------------------------
 
@@ -211,15 +408,18 @@ class FileReader:
         project_root: 工程根目录绝对路径。
         sensitive_checker: 可选敏感文件检查器。为 ``None`` 时用模块级
             :func:`~cat_mcp.fs.sensitive.is_sensitive`。
+        access: 可选读授权判定器；传入后 stat/read 在 resolve 前后都校验路径前缀授权。
     """
 
     def __init__(
         self,
         project_root: str,
         sensitive_checker: SensitiveFileChecker | None = None,
+        access: ReadAccess | None = None,
     ) -> None:
         self._resolver = SecurePathResolver(project_root)
         self._sensitive_checker = sensitive_checker
+        self._access = access
 
     # ------------------------------------------------------------------
     # 公共接口
@@ -283,7 +483,13 @@ class FileReader:
             CatError (UNSUPPORTED_ENCODING): 无法检测编码（二进制文件）。
             CatError (FILE_NOT_FOUND): 文件不存在。
         """
+        # 授权：先对规范化输入路径校验（防存在性探测），resolve 后再对规范路径复核
+        if self._access is not None:
+            self._access.require_input(path, base)
+
         with self._resolver.resolve(path, base=base) as rp:
+            if self._access is not None:
+                self._access.require(rp.resolved_path)
             # 敏感文件检查
             self._check_sensitive(rp.resolved_path)
 
@@ -395,9 +601,14 @@ class FileReader:
         _validate_path_format(base)
         target = _normalize(path, base)
 
+        if self._access is not None:
+            self._access.require_input(path, base)
+
         if not target or target == ".":
             # 工程根
             with self._resolver.resolve(path, base=base) as rp:
+                if self._access is not None:
+                    self._access.require(rp.resolved_path)
                 self._check_sensitive(rp.resolved_path)
                 st = rp.stat(follow_symlinks=False)
                 return _build_stat_entry_from_raw(
@@ -810,13 +1021,16 @@ def _register_cat_reader_tools(
         # 确定基准路径
         base = _resolve_base(path_base, workspace)
 
-        # 创建 FileReader 并执行 stat
-        reader = FileReader(root_path)
-        result = reader.stat(path, base=base)
-
-        # 移除 path 字段（输出不包含 path — 客户端已知路径）
-        # 但 cat_stat 契约输出包含 path，保留
-        return result
+        # 创建 FileReader（带路径前缀读授权）并执行 stat；审计 success/denied/failure
+        reader = FileReader(
+            root_path, access=ReadAccess(subject, project_id)
+        )
+        return run_read_audited(
+            action="stat", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=path, base=base,
+            fn=lambda: reader.stat(path, base=base),
+            path_of=lambda r: r.get("path", ""),
+        )
 
     # ------------------------------------------------------------------
     # cat_read_file
@@ -871,23 +1085,33 @@ def _register_cat_reader_tools(
                 "byte_offset is mutually exclusive with start_line/end_line",
             )
 
-        # 创建 FileReader 并执行读取
-        reader = FileReader(root_path)
-        result = reader.read_file(
-            path,
-            base=base,
-            start_line=start_line,
-            end_line=end_line,
-            max_bytes=max_bytes,
-            expected_version=expected_version,
-            byte_offset=byte_offset,
+        # 创建 FileReader（带路径前缀读授权）并执行读取
+        reader = FileReader(
+            root_path, access=ReadAccess(subject, project_id)
         )
 
-        # 清理响应（符合契约格式）
-        # 移除内部使用的 MIME（该字段不在 cat_read_file 输出契约中）
-        result.pop("MIME", None)
+        def _do_read() -> dict[str, Any]:
+            res = reader.read_file(
+                path,
+                base=base,
+                start_line=start_line,
+                end_line=end_line,
+                max_bytes=max_bytes,
+                expected_version=expected_version,
+                byte_offset=byte_offset,
+            )
+            # 移除内部使用的 MIME（该字段不在 cat_read_file 输出契约中）
+            res.pop("MIME", None)
+            return res
 
-        return result
+        # 读审计（CAT-27）：规范相对路径 + 返回内容的字节数（非字符数），不含内容；
+        # 拒绝记 denied、其它失败记 failure
+        return run_read_audited(
+            action="read", subject=subject, project_id=project_id,
+            workspace_id=workspace_id, path=path, base=base, fn=_do_read,
+            path_of=lambda r: r.get("path", ""),
+            bytes_of=lambda r: len(str(r.get("content", "")).encode("utf-8", "surrogateescape")),
+        )
 
 
 # ---------------------------------------------------------------------------
