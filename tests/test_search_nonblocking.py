@@ -65,10 +65,18 @@ def _run_searches(srv, user, ws, n):
     return ts, out
 
 
+def _wait_entered(seen, n, timeout=10.0):
+    """等到 n 个慢搜索都已进入执行（即都已占住并发槽位），避免依赖固定 sleep 的时序。"""
+    deadline = time.monotonic() + timeout
+    while len(seen) < n and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(seen) >= n, f"仅 {len(seen)}/{n} 个慢搜索进入执行"
+
+
 def test_light_call_not_blocked_by_slow_searches(env, slow_search):
     ws = env.open_ws("tok-alice", "p")
     ts, out = _run_searches(env, "alice", ws, 6)
-    time.sleep(0.5)  # 让慢搜索都进入执行
+    _wait_entered(slow_search, 6)
     t0 = time.monotonic()
     r = env.call("tok-bob", "cat_get_capabilities", {})
     lat = time.monotonic() - t0
@@ -98,7 +106,7 @@ def test_concurrency_limit_rejects_not_queues_and_isolated(env, slow_search):
     ws_b = env.open_ws("tok-bob", "p")
     limit = 8  # tests/_harness.py 中 max_concurrent_per_subject
     ts, out = _run_searches(env, "alice", ws_a, limit)
-    time.sleep(0.6)
+    _wait_entered(slow_search, limit)
     t0 = time.monotonic()
     extra = env.call("tok-alice", "cat_search_text",
                      {"workspace_id": ws_a, "query": "needle", "mode": "literal"})
