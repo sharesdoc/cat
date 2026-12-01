@@ -279,7 +279,7 @@ def _move_path(
     lock_mgr = get_lock_manager()
     lock_paths = sorted([source_path, dest_path])
     lock_ctx = lock_mgr.acquire_write_lock(
-        "mover", lock_paths, timeout=30.0,
+        "mover", lock_paths, timeout=30.0, project_root=resolver.project_root,
     )
 
     try:

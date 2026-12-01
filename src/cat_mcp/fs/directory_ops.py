@@ -190,16 +190,21 @@ def _register_cat_directory_ops_tools(
                     }
 
             # 10. 创建目录
-            created = _create_directory(
-                resolver=resolver,
-                target=path,
-                base=base,
-                parents=parents,
-                checker=checker,
-                subject=subject,
-                project_id=project_id,
-                access_checker=access_checker,
-            )
+            from cat_mcp.fs.lock import get_lock_manager
+
+            with get_lock_manager().acquire_write_lock(
+                subject, [resolved_path], project_root=project_root,
+            ):
+                created = _create_directory(
+                    resolver=resolver,
+                    target=path,
+                    base=base,
+                    parents=parents,
+                    checker=checker,
+                    subject=subject,
+                    project_id=project_id,
+                    access_checker=access_checker,
+                )
 
             # 11. 审计日志
             from cat_mcp.fs.audit import get_audit_logger

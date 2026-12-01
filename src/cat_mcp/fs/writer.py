@@ -271,6 +271,7 @@ def _register_cat_write_tools(
                     request_id=request_id,
                     subject=subject,
                     expected_version=expected_version if mode == "replace" else None,
+                    mode=mode,
                 )
 
                 # 幂等命中：status 不是 PREPARED 说明是已有操作的重复请求

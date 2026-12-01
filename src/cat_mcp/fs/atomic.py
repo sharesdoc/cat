@@ -91,6 +91,7 @@ class CommitContext:
     status: CommitStatus
     file_hash: str | None
     _lock_ctx: Any | None = field(repr=False, default=None)
+    mode: str = "upsert"
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +149,7 @@ class AtomicWriter:
         subject: str | None = None,
         expected_version: str | None = None,
         content_files: list[str] | None = None,
+        mode: str = "upsert",
     ) -> CommitContext:
         """准备一次原子写入：创建操作记录 + 写入临时文件。
 
@@ -188,14 +190,18 @@ class AtomicWriter:
             if not req_id:
                 req_id = workspace.get("request_id", "")
 
-        lock_ctx = self._lock_mgr.acquire_write_lock(subj, [file_path], timeout=30.0)
+        if mode not in ("create", "replace", "upsert"):
+            raise CatError(ErrorCode.INVALID_ARGUMENT, "Invalid write mode")
+        lock_ctx = self._lock_mgr.acquire_write_lock(
+            subj, [file_path], timeout=30.0, project_root=self._project_root,
+        )
 
         # 持锁后任何异常（版本冲突、路径不安全、磁盘满等）都必须释放锁，
         # 否则同路径后续写入会一直等到锁超时
         try:
             return self._prepare_write_locked(
                 file_path, content, lock_ctx, subj, ws_id, req_id, expected_version,
-                content_files,
+                content_files, mode,
             )
         except BaseException:
             self._lock_mgr.release_write_lock(lock_ctx.lock_id)
@@ -211,6 +217,7 @@ class AtomicWriter:
         req_id: str,
         expected_version: str | None,
         content_files: list[str] | None = None,
+        mode: str = "upsert",
     ) -> CommitContext:
         """:meth:`prepare_write` 的持锁部分；成功时锁交给返回的 ctx，由 commit/abort 释放。"""
         # 0.5 锁内版本校验（消除 TOCTOU 窗口）
@@ -253,6 +260,10 @@ class AtomicWriter:
             old_mode: int | None = None  # 旧文件权限位，覆盖写时沿用
             try:
                 st = os.stat(target_name, dir_fd=dir_fd, follow_symlinks=False)
+                if mode == "create":
+                    raise CatError(ErrorCode.FILE_ALREADY_EXISTS, "Target already exists")
+                if not stat_module.S_ISREG(st.st_mode):
+                    raise CatError(ErrorCode.UNSAFE_PATH, "Target is not a regular file")
                 if stat_module.S_ISREG(st.st_mode):
                     target_exists = True
                     old_mode = st.st_mode & 0o7777
@@ -271,6 +282,9 @@ class AtomicWriter:
                         ErrorCode.OPERATION_FAILED,
                         f"Cannot stat target file: {exc}",
                     )
+
+            if mode == "replace" and not target_exists:
+                raise CatError(ErrorCode.FILE_NOT_FOUND, "Target does not exist")
 
             # 3. 创建独占临时文件
             temp_name = _make_temp_name(target_name)
@@ -396,6 +410,7 @@ class AtomicWriter:
                 status=CommitStatus.PREPARED,
                 file_hash=file_hash,
                 _lock_ctx=lock_ctx,
+                mode=mode,
             )
 
         operation_id = op["id"] if op else ""
@@ -421,6 +436,7 @@ class AtomicWriter:
             status=CommitStatus.PREPARED,
             file_hash=file_hash,
             _lock_ctx=lock_ctx,
+            mode=mode,
         )
 
     def commit_write(self, ctx: CommitContext) -> None:
@@ -452,7 +468,18 @@ class AtomicWriter:
             # 3. os.rename 原子替换
             #    在 macOS/Linux 上，rename(2) 是原子操作（同文件系统）
             try:
-                os.rename(temp_basename, target_basename, src_dir_fd=rp.dir_fd, dst_dir_fd=rp.dir_fd)
+                if ctx.mode == "create":
+                    os.link(temp_basename, target_basename, src_dir_fd=rp.dir_fd,
+                            dst_dir_fd=rp.dir_fd, follow_symlinks=False)
+                    # Publication happened; a subsequent failure is ambiguous.
+                    ctx.status = CommitStatus.IN_DOUBT
+                    os.unlink(temp_basename, dir_fd=rp.dir_fd)
+                else:
+                    os.rename(temp_basename, target_basename,
+                              src_dir_fd=rp.dir_fd, dst_dir_fd=rp.dir_fd)
+                    ctx.status = CommitStatus.IN_DOUBT
+            except FileExistsError as exc:
+                raise CatError(ErrorCode.FILE_ALREADY_EXISTS, "Target already exists") from exc
             except OSError as exc:
                 raise CatError(
                     ErrorCode.OPERATION_FAILED,
@@ -488,6 +515,15 @@ class AtomicWriter:
         Args:
             ctx: 由 :meth:`prepare_write` 返回的提交上下文。
         """
+        if ctx.status == CommitStatus.IN_DOUBT:
+            try:
+                self._state.update_operation_status(ctx.operation_id, "in_doubt")
+            finally:
+                if ctx._lock_ctx is not None:
+                    lock_id = ctx._lock_ctx.lock_id
+                    ctx._lock_ctx = None
+                    self._lock_mgr.release_write_lock(lock_id)
+            return
         if ctx.status == CommitStatus.COMMITTED:
             raise CatError(
                 ErrorCode.OPERATION_FAILED,

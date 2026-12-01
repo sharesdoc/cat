@@ -69,6 +69,7 @@ class LockContext(AbstractContextManager["LockContext"]):
     subject: str
     acquired_at: float
     _manager: WriteLockManager | None = field(repr=False, default=None)
+    _domain: tuple[str, int, int] | None = field(repr=False, default=None)
 
     def __exit__(
         self,
@@ -119,6 +120,7 @@ class WriteLockManager:
         # 活跃锁跟踪：lock_id → LockContext
         self._active_locks: dict[str, LockContext] = {}
         self._active_lock = threading.Lock()
+        self._condition = threading.Condition(self._active_lock)
 
     # ------------------------------------------------------------------
     # 公共接口
@@ -129,125 +131,60 @@ class WriteLockManager:
         subject: str,
         file_paths: list[str],
         timeout: float = 30.0,
+        *,
+        project_root: str | None = None,
     ) -> LockContext:
-        """获取一组文件的写入锁。
+        """Serialize overlapping physical roots, not unrelated projects.
 
-        对 *file_paths* 中的每个路径生成锁键（文件级 + 目录级），
-        按字母序排序后依次获取。锁定后返回 :class:`LockContext`，
-        供调用方通过 ``with`` 语句或手动 ``release_write_lock`` 释放。
-
-        锁键生成策略（"工程+规范路径锁、目录层级锁"）：
-        - ``file:<规范化路径>`` — 文件级锁键
-        - ``dir:<上级目录>`` — 每级祖先目录锁键（含根 ``dir:.``）
-        - 所有锁键排序后获取，保证稳定顺序，防止死锁
-
-        Args:
-            subject: 已认证的主体标识。
-            file_paths: 工程相对路径列表（已规范化）。
-            timeout: 每个锁键获取的超时秒数（默认 30.0）。
-
-        Returns:
-            :class:`LockContext`，持锁后有效。
-
-        Raises:
-            CatError (CONCURRENT_MODIFICATION): 持锁超时或失败时。
-            CatError (INVALID_ARGUMENT): ``file_paths`` 为空时。
+        A missing root is a conservative global lock for legacy callers.
+        Root aliases use device/inode identity; nested roots also conflict.
         """
         if not file_paths:
-            raise CatError(
-                ErrorCode.INVALID_ARGUMENT,
-                "file_paths must not be empty",
-            )
+            raise CatError(ErrorCode.INVALID_ARGUMENT, "file_paths must not be empty")
+        domain = None
+        if project_root is not None:
+            real = os.path.realpath(project_root)
+            st = os.stat(real)
+            domain = (real, st.st_dev, st.st_ino)
+        deadline = time.monotonic() + timeout
 
-        # 1. 生成锁键（路径 + 上级目录），排序稳定
-        lock_keys = self._get_lock_keys(file_paths)
+        def conflicts(other: tuple[str, int, int] | None) -> bool:
+            if domain is None or other is None:
+                return True
+            if domain[1:] == other[1:]:
+                return True
+            common = os.path.commonpath([domain[0], other[0]])
+            return common in (domain[0], other[0])
 
-        # 2. 生成锁 ID
-        lock_id = secrets.token_urlsafe(16)
-
-        # 3. 依次获取锁
-        acquired_keys: list[str] = []
-        try:
-            for key in lock_keys:
-                self._ensure_lock(key)
-                lock = self._locks[key]
-                acquired = lock.acquire(timeout=timeout)
-                if not acquired:
+        with self._condition:
+            while any(conflicts(c._domain) for c in self._active_locks.values()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise CatError(
-                        ErrorCode.CONCURRENT_MODIFICATION,
-                        f"Failed to acquire write lock for {key} "
-                        f"(timeout={timeout}s)",
+                        ErrorCode.CONCURRENT_MODIFICATION, "Write lock timeout",
                     )
-                acquired_keys.append(key)
-        except Exception:
-            # 释放已获取的锁（逆序）
-            for key in reversed(acquired_keys):
-                try:
-                    self._locks[key].release()
-                except Exception:
-                    pass
-            raise
-
-        # 4. 注册活跃锁
-        ctx = LockContext(
-            lock_id=lock_id,
-            paths=file_paths,
-            subject=subject,
-            acquired_at=time.monotonic(),
-            _manager=self,
-        )
-        with self._active_lock:
-            self._active_locks[lock_id] = ctx
-
-        return ctx
+                self._condition.wait(remaining)
+            ctx = LockContext(
+                lock_id=secrets.token_urlsafe(16),
+                paths=list(file_paths),
+                subject=subject,
+                acquired_at=time.monotonic(),
+                _manager=self,
+                _domain=domain,
+            )
+            self._active_locks[ctx.lock_id] = ctx
+            return ctx
 
     def release_write_lock(self, lock_id: str) -> None:
-        """释放指定 *lock_id* 的写入锁。
-
-        Args:
-            lock_id: 由 :meth:`acquire_write_lock` 返回的锁标识。
-
-        Raises:
-            CatError (OPERATION_FAILED): ``lock_id`` 不存在时。
-        """
-        with self._active_lock:
-            ctx = self._active_locks.pop(lock_id, None)
-
-        if ctx is None:
-            raise CatError(
-                ErrorCode.OPERATION_FAILED,
-                f"Lock not found: {lock_id}",
-            )
-
-        # 重新生成锁键并逆序释放
-        lock_keys = self._get_lock_keys(ctx.paths)
-        for key in reversed(lock_keys):
-            try:
-                lock = self._locks.get(key)
-                if lock is not None:
-                    lock.release()
-            except Exception:
-                logger.exception("Failed to release lock key %s", key)
+        with self._condition:
+            if self._active_locks.pop(lock_id, None) is None:
+                raise CatError(ErrorCode.OPERATION_FAILED, "Lock not found")
+            self._condition.notify_all()
 
     def _release_ctx_lock(self, lock_id: str) -> None:
-        """由 ``LockContext.__exit__`` 调用，空安全释放锁。
-
-        与 :meth:`release_write_lock` 共享同一锁 ID；
-        锁已释放过时静默跳过，不抛出异常。
-        """
-        with self._active_lock:
-            ctx = self._active_locks.pop(lock_id, None)
-        if ctx is None:
-            return  # 已释放或不存在，静默忽略
-
-        lock_keys = self._get_lock_keys(ctx.paths)
-        for key in reversed(lock_keys):
-            try:
-                lock = self._locks.get(key)
-                if lock is not None:
-                    lock.release()
-            except Exception:
-                logger.exception("Failed to release lock key %s", key)
+        with self._condition:
+            if self._active_locks.pop(lock_id, None) is not None:
+                self._condition.notify_all()
 
     def check_version(
         self,

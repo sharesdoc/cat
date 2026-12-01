@@ -822,6 +822,7 @@ def _assemble_and_commit(
         subject=subject,
         request_id=request_id or upload_id,
         expected_version=expected_version if mode == "replace" else None,
+        mode=mode,
     )
 
     try:

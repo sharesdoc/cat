@@ -169,6 +169,7 @@ def _register_cat_copy_tools(
                 workspace=workspace,
                 request_id=request_id,
                 subject=subject,
+                mode="create",
             )
 
             if ctx.status == CommitStatus.PREPARED:

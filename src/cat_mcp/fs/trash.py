@@ -327,7 +327,9 @@ def _trash_path(
     from cat_mcp.fs.lock import get_lock_manager
 
     lock_mgr = get_lock_manager()
-    lock_ctx = lock_mgr.acquire_write_lock("trash", [target], timeout=30.0)
+    lock_ctx = lock_mgr.acquire_write_lock(
+        "trash", [target], timeout=30.0, project_root=project_root,
+    )
 
     try:
         # 锁内 re-resolve 源父目录 fd
