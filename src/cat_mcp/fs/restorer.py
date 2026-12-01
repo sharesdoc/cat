@@ -60,6 +60,7 @@ def _restore_file(
     revision_id: str | None = None,
     trash_path: str | None = None,
     request_id: str | None = None,
+    workspace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """从历史版本或回收区恢复文件。
 
@@ -299,6 +300,9 @@ def _restore_file(
             content=source_data,
             subject=subject,
             request_id=final_request_id,
+            workspace=workspace,
+            mode="replace" if current_exists else "create",
+            expected_version=current_hash if current_exists else None,
         )
 
         # 幂等命中：status 不是 PREPARED 说明是已有操作的重复请求
@@ -397,6 +401,7 @@ def _register_cat_restore_tools(
                 revision_id=revision_id,
                 trash_path=trash_path,
                 request_id=request_id,
+                workspace=workspace,
             )
         except Exception as exc:
             # 失败/拒绝路径统一记审计（path 为工程相对路径）

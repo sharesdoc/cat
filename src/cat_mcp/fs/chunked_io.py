@@ -165,31 +165,34 @@ def _expire_stale_sessions(state: Any) -> None:
 def _idempotent_finish_result(
     state: Any, subject: str, upload_id: str, request_id: str | None,
 ) -> dict[str, Any] | None:
-    """若同一 finish 请求此前已成功提交，返回原结果，否则返回 ``None``。
-
-    命中条件：会话属于 *subject*，且该主体下存在同 request_id（缺省用 upload_id）、
-    input_digest 等于会话 expected_sha256 的 committed 操作。命中后补标会话 completed。
-    """
     session = state.get_upload_session(upload_id)
     if session is None or session["subject"] != subject:
         return None
-    op = state.get_operation(request_id or upload_id, subject)
-    if op is None or op.get("status") != "committed":
+    if session["status"] not in ("active", "completed"):
         return None
-    if op.get("input_digest") != session["expected_sha256"]:
+    intent = state.get_upload_intent(upload_id)
+    if intent is None:
         return None
+    if (
+        intent["subject"] != subject
+        or intent["workspace_id"] != session["workspace_id"]
+        or intent["project_id"] != session["project_id"]
+        or intent["path"] != session["path"]
+        or intent["after_hash"] != session["expected_sha256"]
+        or intent["request_id"] != (request_id or upload_id)
+    ):
+        raise CatError(ErrorCode.REQUEST_ID_CONFLICT, "Upload identity conflict")
+    if intent["phase"] != "committed" or intent["status"] != "committed":
+        raise CatError(ErrorCode.CONCURRENT_MODIFICATION, "Upload write is unresolved")
     if session["status"] == "active":
         state.update_upload_session_status(upload_id, "completed")
         proj = state.get_project(session["project_id"])
         if proj is not None:
-            _cleanup_chunks(proj.get("root_path", ""), upload_id, state.get_upload_chunks(upload_id))
+            _cleanup_chunks(proj["root_path"], upload_id, state.get_upload_chunks(upload_id))
     return {
-        "upload_id": upload_id,
-        "path": session["path"],
-        "size": session["expected_size"],
-        "sha256": session["expected_sha256"],
-        "version": session["expected_sha256"],
-        "operation_id": op["id"],
+        "upload_id": upload_id, "path": session["path"],
+        "size": session["expected_size"], "sha256": session["expected_sha256"],
+        "version": session["expected_sha256"], "operation_id": intent["operation_id"],
         "idempotent_replay": True,
     }
 
@@ -664,12 +667,12 @@ def _finish_upload(
     from cat_mcp.fs.paths import SecurePathResolver
     from cat_mcp.fs.quota import check_concurrency, get_quota_manager
 
-    # 幂等命中优先于会话状态/目标存在性检查：重试已成功的 finish 返回原结果
-    replay = _idempotent_finish_result(state, subject, upload_id, request_id)
-    if replay is not None:
-        return replay
-
-    session = _get_active_upload(state, upload_id, subject)
+    # Revalidate current workspace and target authorization before any replay.
+    session = state.get_upload_session(upload_id)
+    if session is None or session["subject"] != subject:
+        raise CatError(ErrorCode.FORBIDDEN, "Upload session not available")
+    if session["status"] not in ("active", "completed"):
+        raise CatError(ErrorCode.OPERATION_FAILED, "Upload session is not active")
     workspace_id: str = session["workspace_id"]
     if workspace_mgr is not None:
         workspace_mgr.get_workspace(subject, workspace_id)
@@ -684,6 +687,13 @@ def _finish_upload(
     expected_size: int = session["expected_size"]
     expected_sha256: str = session["expected_sha256"]
 
+    with SecurePathResolver(project_root).resolve(target_path) as rp:
+        _check_target_allowed(subject, project_id, workspace_id, rp.resolved_path, "write")
+    state.assert_write_allowed(project_root, [target_path])
+    replay = _idempotent_finish_result(state, subject, upload_id, request_id)
+    if replay is not None:
+        return replay
+    session = _get_active_upload(state, upload_id, subject)
     meta = _load_meta(project_root, upload_id)
     mode: str = meta.get("mode", "create")
     expected_version: str | None = meta.get("expected_version")
@@ -821,15 +831,20 @@ def _assemble_and_commit(
         content_files=chunk_files,
         subject=subject,
         request_id=request_id or upload_id,
+        workspace={"id": session["workspace_id"], "project_id": session["project_id"],
+                   "subject": subject},
         expected_version=expected_version if mode == "replace" else None,
-        mode=mode,
+        mode=mode, upload_id=upload_id, required_hash=expected_sha256,
     )
 
-    try:
-        atomic_writer.commit_write(commit_ctx)
-    except Exception:
-        atomic_writer.abort_write(commit_ctx)
-        raise
+    from cat_mcp.fs.atomic import CommitStatus
+
+    if commit_ctx.status == CommitStatus.PREPARED:
+        try:
+            atomic_writer.commit_write(commit_ctx)
+        except Exception:
+            atomic_writer.abort_write(commit_ctx)
+            raise
 
     # 上传成功，标记 session 完成
     state.update_upload_session_status(upload_id, "completed")

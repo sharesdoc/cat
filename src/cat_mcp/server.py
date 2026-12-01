@@ -378,7 +378,7 @@ def create_app(
     # 依据: Task-R-20261126012656449-P0
     from cat_mcp.fs.lock import WriteLockManager, set_lock_manager
 
-    _lock_mgr = WriteLockManager()
+    _lock_mgr = WriteLockManager(state=manager)
     set_lock_manager(_lock_mgr)
 
     # ------------------------------------------------------------------

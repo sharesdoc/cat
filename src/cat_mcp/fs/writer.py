@@ -242,6 +242,7 @@ def _register_cat_write_tools(
 
             # 9a. 幂等重放：授权通过后返回原提交结果，不再写盘
             if replay_op is not None:
+                state.assert_write_allowed(project_root, [resolved_path])
                 return {
                     "version": replay_op.get("input_digest", ""),
                     "operation_id": replay_op.get("id", ""),

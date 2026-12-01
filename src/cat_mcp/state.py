@@ -21,7 +21,7 @@ from cat_mcp.errors import CatError, ErrorCode
 # Schema version and DDL
 # ---------------------------------------------------------------------------
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_DDL = """
 CREATE TABLE projects (
@@ -289,6 +289,34 @@ class StateManager:
                     );
                 """)
                 self._conn.execute("PRAGMA user_version = 2")
+
+        if current_version < 3:
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute("""
+                    CREATE TABLE write_intents (
+                        operation_id TEXT PRIMARY KEY REFERENCES operations(id),
+                        project_id TEXT NOT NULL,
+                        root_path TEXT NOT NULL,
+                        root_identity TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        temp_name TEXT NOT NULL,
+                        temp_identity TEXT NOT NULL,
+                        before_hash TEXT,
+                        after_hash TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        expected_version TEXT,
+                        upload_id TEXT,
+                        phase TEXT NOT NULL
+                    )
+                """)
+                self._conn.execute(
+                    "CREATE INDEX idx_intent_root ON write_intents(root_identity, phase)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX idx_intent_upload ON write_intents(upload_id)"
+                )
+                self._conn.execute("PRAGMA user_version = 3")
 
     # ------------------------------------------------------------------
     # Projects
@@ -574,7 +602,7 @@ class StateManager:
             (oid, subject, workspace_id, request_id, input_digest, path, now),
         )
         self._conn.commit()
-        return self.get_operation(request_id)  # type: ignore[return-value]
+        return self.get_operation_by_id(oid)  # type: ignore[return-value]
 
     def update_operation_status(self, id: str, status: str) -> bool:
         """Update the status of an operation.
@@ -583,6 +611,10 @@ class StateManager:
         ``completed_at``.  Returns *True* if a row was updated.
         """
         # 依据: Task-R-20261126012656439-P0
+        # File publication owns its terminal state; unrelated error handlers
+        # must never overwrite an ambiguous or already committed write.
+        if self.get_write_intent(id) is not None:
+            return False
         if status in ("committed", "failed"):
             now = _now()
             cur = self._conn.execute(
@@ -598,6 +630,148 @@ class StateManager:
             )
         self._conn.commit()
         return cur.rowcount > 0
+
+    def get_write_intent(self, operation_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM write_intents WHERE operation_id = ?", (operation_id,)
+        ).fetchone()
+        return _row_to_dict(row)
+
+    def get_upload_intent(self, upload_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT i.*, o.status, o.subject, o.workspace_id, o.request_id "
+            "FROM write_intents i JOIN operations o ON o.id=i.operation_id "
+            "WHERE i.upload_id=? AND i.phase!='failed' ORDER BY o.rowid DESC LIMIT 1",
+            (upload_id,),
+        ).fetchone()
+        return _row_to_dict(row)
+
+    def create_write_intent(
+        self, *, subject: str, workspace_id: str, request_id: str,
+        project_id: str, root_path: str, root_identity: str, path: str,
+        temp_name: str, temp_identity: str, before_hash: str | None,
+        after_hash: str, mode: str, expected_version: str | None,
+        backup_ref: str | None, upload_id: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically persist operation, revision and publication intent."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if upload_id:
+                existing = self.get_upload_intent(upload_id)
+                if existing is not None:
+                    op = self.get_operation_by_id(existing["operation_id"])
+                else:
+                    op = None
+            else:
+                op = self.get_operation(request_id, subject, workspace_id)
+            if op and op["status"] != "failed":
+                intent = self.get_write_intent(op["id"])
+                if (
+                    intent is None
+                    or op["subject"] != subject
+                    or op["request_id"] != request_id
+                    or intent["project_id"] != project_id
+                    or intent["root_identity"] != root_identity
+                    or intent["path"] != path
+                    or intent["after_hash"] != after_hash
+                    or intent["mode"] != mode
+                    or intent["expected_version"] != expected_version
+                    or intent["upload_id"] != upload_id
+                    or (upload_id and op["workspace_id"] != workspace_id)
+                ):
+                    raise CatError(ErrorCode.REQUEST_ID_CONFLICT, "Write identity conflict")
+                if op["status"] != "committed":
+                    raise CatError(ErrorCode.CONCURRENT_MODIFICATION, "Write is unresolved")
+                return op, False
+            oid = _generate_id()
+            self._conn.execute(
+                "INSERT INTO operations(id,subject,workspace_id,request_id,input_digest,"
+                "path,status,before_version,after_version,started_at) "
+                "VALUES(?,?,?,?,?,?,'prepared',?,?,?)",
+                (oid, subject, workspace_id, request_id, after_hash, path,
+                 before_hash, after_hash, _now()),
+            )
+            self._conn.execute(
+                "INSERT INTO revisions(id,operation_id,before_blob_ref,after_hash) "
+                "VALUES(?,?,?,?)", (_generate_id(), oid, backup_ref, after_hash),
+            )
+            self._conn.execute(
+                "INSERT INTO write_intents VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'ready')",
+                (oid, project_id, root_path, root_identity, path, temp_name,
+                 temp_identity, before_hash, after_hash, mode, expected_version, upload_id),
+            )
+            return self.get_operation_by_id(oid), True  # type: ignore[return-value]
+
+    def set_write_phase(self, operation_id: str, phase: str) -> None:
+        """Persist both state machines in one SQLite transaction."""
+        allowed = {
+            "ready": {"publishing", "failed", "in_doubt"},
+            "publishing": {"committed", "failed", "in_doubt"},
+            "in_doubt": {"committed", "failed", "in_doubt"},
+        }
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            intent = self.get_write_intent(operation_id)
+            if intent is None or phase not in allowed.get(intent["phase"], set()):
+                raise CatError(ErrorCode.OPERATION_FAILED, "Invalid write transition")
+            self._conn.execute(
+                "UPDATE write_intents SET phase=? WHERE operation_id=?",
+                (phase, operation_id),
+            )
+            status = "prepared" if phase == "publishing" else phase
+            self._conn.execute(
+                "UPDATE operations SET status=?, completed_at=? WHERE id=?",
+                (status, _now() if status in ("committed", "failed") else None,
+                 operation_id),
+            )
+
+    def pending_write_intents(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM write_intents WHERE phase IN ('ready','publishing','in_doubt')"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def assert_write_allowed(self, root_path: str, paths: list[str]) -> None:
+        root = os.path.realpath(root_path)
+        st = os.stat(root)
+        identity = f"{st.st_dev}:{st.st_ino}"
+        for intent in self.pending_write_intents():
+            oldroot = intent["root_path"]
+            if intent["root_identity"] == identity:
+                oldroot = root
+            oldpath = os.path.normpath(os.path.join(oldroot, intent["path"]))
+            for path in paths:
+                newpath = os.path.normpath(os.path.join(root, path))
+                common = os.path.commonpath([oldpath, newpath])
+                if common in (oldpath, newpath):
+                    raise CatError(
+                        ErrorCode.CONCURRENT_MODIFICATION, "Path has unresolved write",
+                    )
+
+    def resolve_write_intent(self, operation_id: str, outcome: str, operator: str) -> None:
+        """Offline administrator only; caller must verify disk evidence first."""
+        if outcome not in ("committed", "failed") or not operator.strip():
+            raise CatError(ErrorCode.INVALID_ARGUMENT, "Invalid recovery resolution")
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            intent = self.get_write_intent(operation_id)
+            if intent is None or intent["phase"] != "in_doubt":
+                raise CatError(ErrorCode.OPERATION_FAILED, "Not an unresolved write")
+            self._conn.execute(
+                "UPDATE write_intents SET phase=? WHERE operation_id=?",
+                (outcome, operation_id),
+            )
+            self._conn.execute(
+                "UPDATE operations SET status=?, completed_at=? WHERE id=?",
+                (outcome, _now(), operation_id),
+            )
+            self._conn.execute(
+                "INSERT INTO audit_log(event_id,subject,project_id,action,"
+                "canonical_relative_path,outcome,correlation_id,timestamp) "
+                "VALUES(?,?,?,'write.resolve',?,?,?,?)",
+                (_generate_id(), operator, intent["project_id"], intent["path"],
+                 outcome, operation_id, _now()),
+            )
 
     def get_operation(
         self,

@@ -112,7 +112,8 @@ class WriteLockManager:
             ...
     """
 
-    def __init__(self) -> None:
+    def __init__(self, state: Any = None) -> None:
+        self._state = state
         # 资源键 → threading.Lock 映射（惰性初始化）
         self._locks: dict[str, threading.Lock] = {}
         self._locks_lock = threading.Lock()
@@ -172,6 +173,8 @@ class WriteLockManager:
                 _manager=self,
                 _domain=domain,
             )
+            if self._state is not None and project_root is not None:
+                self._state.assert_write_allowed(project_root, file_paths)
             self._active_locks[ctx.lock_id] = ctx
             return ctx
 

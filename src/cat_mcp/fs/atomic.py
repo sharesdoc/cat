@@ -150,6 +150,8 @@ class AtomicWriter:
         expected_version: str | None = None,
         content_files: list[str] | None = None,
         mode: str = "upsert",
+        upload_id: str | None = None,
+        required_hash: str | None = None,
     ) -> CommitContext:
         """准备一次原子写入：创建操作记录 + 写入临时文件。
 
@@ -201,7 +203,8 @@ class AtomicWriter:
         try:
             return self._prepare_write_locked(
                 file_path, content, lock_ctx, subj, ws_id, req_id, expected_version,
-                content_files, mode,
+                content_files, mode, upload_id, required_hash,
+                (workspace or {}).get("project_id", ""),
             )
         except BaseException:
             self._lock_mgr.release_write_lock(lock_ctx.lock_id)
@@ -218,8 +221,12 @@ class AtomicWriter:
         expected_version: str | None,
         content_files: list[str] | None = None,
         mode: str = "upsert",
+        upload_id: str | None = None,
+        required_hash: str | None = None,
+        project_id: str = "",
     ) -> CommitContext:
         """:meth:`prepare_write` 的持锁部分；成功时锁交给返回的 ctx，由 commit/abort 释放。"""
+        self._state.assert_write_allowed(self._project_root, [file_path])
         # 0.5 锁内版本校验（消除 TOCTOU 窗口）
         if expected_version is not None:
             self._lock_mgr.check_version(file_path, expected_version, self._resolver)
@@ -344,6 +351,8 @@ class AtomicWriter:
                     if old_mode is not None:
                         os.fchmod(temp_fd, old_mode)
                     os.fsync(temp_fd)
+                    st_temp = os.fstat(temp_fd)
+                    temp_identity = f"{st_temp.st_dev}:{st_temp.st_ino}"
                 except OSError as exc:
                     os.close(temp_fd)
                     _cleanup_temp(dir_fd, temp_name)
@@ -353,6 +362,14 @@ class AtomicWriter:
                     )
 
                 os.close(temp_fd)
+                actual_fd = os.open(temp_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                try:
+                    actual_hash = _hash_fd(actual_fd)
+                finally:
+                    os.close(actual_fd)
+                if actual_hash != file_hash or (required_hash and actual_hash != required_hash):
+                    raise CatError(ErrorCode.OPERATION_FAILED, "Staged content hash changed")
+                os.fsync(dir_fd)
 
                 # 5. 暂存 temp 绝对路径
                 parent_dir = PurePosixPath(resolved_path).parent
@@ -366,332 +383,178 @@ class AtomicWriter:
                     backup_path = self._backup_file(
                         file_path, dir_fd=dir_fd, target_name=target_name,
                     )
+                    if backup_path is None or _hash_file_at_path(backup_path) != existing_hash:
+                        raise CatError(ErrorCode.OPERATION_FAILED, "Backup not durable or changed")
+                    backup_fd = os.open(os.path.dirname(backup_path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.fsync(backup_fd)
+                    finally:
+                        os.close(backup_fd)
             except BaseException:
                 _cleanup_temp(dir_fd, temp_name)
                 raise
 
-        # 7. 创建数据库操作记录（幂等）
-        # 未显式提供 request_id 时生成唯一 id（前缀为目标基名，供崩溃恢复按基名匹配）；
-        # 否则同名文件的第二次写入会因 request_id 相同而被误判为 REQUEST_ID_CONFLICT。
-        eff_req_id = req_id or f"{file_basename}{_AUTO_REQ_SEP}{secrets.token_hex(6)}"
+        # Persist complete identity before changing the target.
+        root_st = os.stat(self._project_root)
+        root_identity = f"{root_st.st_dev}:{root_st.st_ino}"
         try:
-            op, is_new = self._state.create_operation_idempotent(
-                subject=subj,
-                workspace_id=ws_id,
-                request_id=eff_req_id,
-                path=file_path,
-                input_digest=file_hash,
+            op, is_new = self._state.create_write_intent(
+                subject=subj, workspace_id=ws_id,
+                request_id=req_id or secrets.token_urlsafe(16),
+                project_id=project_id, root_path=self._project_root,
+                root_identity=root_identity, path=file_path,
+                temp_name=temp_name, temp_identity=temp_identity,
+                before_hash=existing_hash, after_hash=file_hash, mode=mode,
+                expected_version=expected_version, upload_id=upload_id,
+                backup_ref=os.path.basename(backup_path) if backup_path else None,
             )
         except BaseException:
-            # 记录创建失败（如 REQUEST_ID_CONFLICT）：清理已写入的临时文件，避免残留
-            _cleanup_temp_path(temp_abs)
+            # Preserve staged data when the database outcome is uncertain.
             raise
         if not is_new:
-            existing_status = op.get("status", "")
-            if existing_status == "committed":
-                # 已提交：清理本次创建的临时文件和锁，返回已有结果
-                # （failed 记录不会命中：create_operation_idempotent 视其为新请求）
-                _cleanup_temp_path(temp_abs)
-                self._lock_mgr.release_write_lock(lock_ctx.lock_id)
-                return CommitContext(
-                    operation_id=op.get("id", ""),
-                    target_path=file_path,
-                    temp_path=temp_abs,
-                    backup_path=backup_path,
-                    status=CommitStatus.COMMITTED,
-                    file_hash=file_hash,
-                )
-            # prepared / in_doubt → 保留锁和临时文件，让调用方继续 commit
+            with self._resolver.resolve(file_path) as rp:
+                _cleanup_temp(rp.dir_fd, temp_name)
+            self._lock_mgr.release_write_lock(lock_ctx.lock_id)
             return CommitContext(
-                operation_id=op.get("id", ""),
-                target_path=file_path,
-                temp_path=temp_abs,
-                backup_path=backup_path,
-                status=CommitStatus.PREPARED,
-                file_hash=file_hash,
-                _lock_ctx=lock_ctx,
-                mode=mode,
+                op["id"], file_path, temp_abs, backup_path,
+                CommitStatus.COMMITTED, file_hash, mode=mode,
             )
-
-        operation_id = op["id"] if op else ""
-
-        # 8. 登记 revision：before_blob_ref 为 .cat_backup 内的相对名（新建文件无旧版本则为 None），
-        #    使 cat_list_changes / cat_restore_file 能拿到真实 revision_id
-        if operation_id:
-            try:
-                self._state.create_revision(
-                    operation_id,
-                    before_blob_ref=os.path.basename(backup_path) if backup_path else None,
-                    after_hash=file_hash,
-                )
-            except BaseException:
-                _cleanup_temp_path(temp_abs)
-                raise
-
         return CommitContext(
-            operation_id=operation_id,
-            target_path=file_path,
-            temp_path=temp_abs,
-            backup_path=backup_path,
-            status=CommitStatus.PREPARED,
-            file_hash=file_hash,
-            _lock_ctx=lock_ctx,
-            mode=mode,
+            op["id"], file_path, temp_abs, backup_path,
+            CommitStatus.PREPARED, file_hash, _lock_ctx=lock_ctx, mode=mode,
         )
+
+    @staticmethod
+    def _file_evidence(dir_fd: int, name: str) -> tuple[str, str] | None:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat_module.S_ISREG(st.st_mode):
+                raise CatError(ErrorCode.UNSAFE_PATH, "Not a regular file")
+            return f"{st.st_dev}:{st.st_ino}", _hash_fd(fd)
+        finally:
+            os.close(fd)
+
+    def _release(self, ctx: CommitContext) -> None:
+        if ctx._lock_ctx is not None:
+            lock_id = ctx._lock_ctx.lock_id
+            ctx._lock_ctx = None
+            self._lock_mgr.release_write_lock(lock_id)
 
     def commit_write(self, ctx: CommitContext) -> None:
-        """原子提交：rename 临时文件到目标文件 + 持久化状态。
-
-        流程：
-        1. ``os.rename``（同文件系统原子操作）替换目标文件
-        2. ``fsync`` 父目录确保目录项持久化
-        3. 更新 ``operations`` 表状态为 COMMITTED
-
-        Args:
-            ctx: 由 :meth:`prepare_write` 返回的提交上下文。
-
-        Raises:
-            CatError: 上下文状态不是 PREPARED、Rename 失败等。
-        """
         if ctx.status != CommitStatus.PREPARED:
-            raise CatError(
-                ErrorCode.OPERATION_FAILED,
-                f"Cannot commit operation in status {ctx.status.value}",
-            )
-
-        # 1. 解析目标路径获取 dir_fd
+            raise CatError(ErrorCode.OPERATION_FAILED, "Invalid commit status")
+        intent = self._state.get_write_intent(ctx.operation_id)
+        if intent is None:
+            raise CatError(ErrorCode.OPERATION_FAILED, "Missing write intent")
         with self._resolver.resolve(ctx.target_path) as rp:
-            # 2. 构建临时文件和目标文件的完整路径（在 dir_fd 所在目录下）
-            temp_basename = os.path.basename(ctx.temp_path)
-            target_basename = rp.name
-
-            # 3. os.rename 原子替换
-            #    在 macOS/Linux 上，rename(2) 是原子操作（同文件系统）
+            temp_name = intent["temp_name"]
+            evidence = self._file_evidence(rp.dir_fd, temp_name)
+            if evidence != (intent["temp_identity"], intent["after_hash"]):
+                raise CatError(ErrorCode.OPERATION_FAILED, "Staged file changed")
+            old = self._file_evidence(rp.dir_fd, rp.name)
+            if ctx.mode == "create" and old is not None:
+                raise CatError(ErrorCode.FILE_ALREADY_EXISTS, "Target already exists")
+            if (old[1] if old else None) != intent["before_hash"]:
+                raise CatError(ErrorCode.VERSION_CONFLICT, "Target changed before publication")
+            self._state.set_write_phase(ctx.operation_id, "publishing")
+            # From this point an interrupted syscall or failed fsync/DB update
+            # must never be reported as a successful or aborted publication.
+            ctx.status = CommitStatus.IN_DOUBT
             try:
-                if ctx.mode == "create":
-                    os.link(temp_basename, target_basename, src_dir_fd=rp.dir_fd,
+                if ctx.mode == "create" or intent["before_hash"] is None:
+                    os.link(temp_name, rp.name, src_dir_fd=rp.dir_fd,
                             dst_dir_fd=rp.dir_fd, follow_symlinks=False)
-                    # Publication happened; a subsequent failure is ambiguous.
-                    ctx.status = CommitStatus.IN_DOUBT
-                    os.unlink(temp_basename, dir_fd=rp.dir_fd)
+                    os.unlink(temp_name, dir_fd=rp.dir_fd)
                 else:
-                    os.rename(temp_basename, target_basename,
-                              src_dir_fd=rp.dir_fd, dst_dir_fd=rp.dir_fd)
-                    ctx.status = CommitStatus.IN_DOUBT
-            except FileExistsError as exc:
-                raise CatError(ErrorCode.FILE_ALREADY_EXISTS, "Target already exists") from exc
-            except OSError as exc:
-                raise CatError(
-                    ErrorCode.OPERATION_FAILED,
-                    f"Atomic rename failed: {exc}",
-                )
-
-            # 4. fsync 父目录确保目录项持久化
-            try:
+                    os.rename(temp_name, rp.name, src_dir_fd=rp.dir_fd,
+                              dst_dir_fd=rp.dir_fd)
                 os.fsync(rp.dir_fd)
-            except OSError as exc:
-                # fsync 失败不阻断流程，但记录告警
-                logger.warning(
-                    "Parent directory fsync failed for %s: %s",
-                    ctx.target_path,
-                    exc,
-                )
-
-        # 5. 更新操作状态；6. 无论状态更新是否抛异常都必须释放写入锁，
-        #    否则同路径后续写入会一直等到锁超时
-        ctx.status = CommitStatus.COMMITTED
-        try:
-            if ctx.operation_id:
-                self._state.update_operation_status(ctx.operation_id, "committed")
-        finally:
-            if ctx._lock_ctx is not None:
-                lock_id = ctx._lock_ctx.lock_id
-                ctx._lock_ctx = None
-                self._lock_mgr.release_write_lock(lock_id)
+                self._state.set_write_phase(ctx.operation_id, "committed")
+                ctx.status = CommitStatus.COMMITTED
+            except FileExistsError as exc:
+                # link itself failed; leave recovery to reconcile if uncertain.
+                self._state.set_write_phase(ctx.operation_id, "in_doubt")
+                raise CatError(ErrorCode.FILE_ALREADY_EXISTS, "Target already exists") from exc
+            except BaseException:
+                # The durable publishing record itself blocks other writes if
+                # SQLite is unavailable and this transition cannot be recorded.
+                try:
+                    self._state.set_write_phase(ctx.operation_id, "in_doubt")
+                except Exception:
+                    logger.exception("Could not record unresolved publication")
+                raise
+            finally:
+                self._release(ctx)
 
     def abort_write(self, ctx: CommitContext) -> None:
-        """中止写入：清理临时文件 + 更新状态为 ABORTED。
-
-        Args:
-            ctx: 由 :meth:`prepare_write` 返回的提交上下文。
-        """
-        if ctx.status == CommitStatus.IN_DOUBT:
-            try:
-                self._state.update_operation_status(ctx.operation_id, "in_doubt")
-            finally:
-                if ctx._lock_ctx is not None:
-                    lock_id = ctx._lock_ctx.lock_id
-                    ctx._lock_ctx = None
-                    self._lock_mgr.release_write_lock(lock_id)
+        if ctx.status in (CommitStatus.IN_DOUBT, CommitStatus.ABORTED):
+            self._release(ctx)
             return
         if ctx.status == CommitStatus.COMMITTED:
-            raise CatError(
-                ErrorCode.OPERATION_FAILED,
-                "Cannot abort a committed operation",
-            )
-
-        # 1. 清理临时文件
-        temp_basename = os.path.basename(ctx.temp_path)
+            raise CatError(ErrorCode.OPERATION_FAILED, "Cannot abort committed write")
         try:
-            # 安全解析目标路径获取 dir_fd
+            intent = self._state.get_write_intent(ctx.operation_id)
+            if intent is None or intent["phase"] != "ready":
+                raise CatError(ErrorCode.OPERATION_FAILED, "Cannot verify abort")
             with self._resolver.resolve(ctx.target_path) as rp:
-                try:
-                    os.unlink(temp_basename, dir_fd=rp.dir_fd)
-                except OSError as exc:
-                    if exc.errno != errno.ENOENT:
-                        logger.warning(
-                            "Failed to remove temp file %s: %s",
-                            ctx.temp_path,
-                            exc,
-                        )
-        except CatError:
-            # 目录结构可能已被删除，通过绝对路径尝试
-            _cleanup_temp_path(ctx.temp_path)
-
-        # 2. 更新操作状态；3. 无论状态更新是否抛异常都释放写入锁
-        ctx.status = CommitStatus.ABORTED
-        try:
-            if ctx.operation_id:
-                self._state.update_operation_status(ctx.operation_id, "failed")
+                evidence = self._file_evidence(rp.dir_fd, intent["temp_name"])
+                if evidence != (intent["temp_identity"], intent["after_hash"]):
+                    raise CatError(ErrorCode.OPERATION_FAILED, "Staged file changed")
+                os.unlink(intent["temp_name"], dir_fd=rp.dir_fd)
+                os.fsync(rp.dir_fd)
+                self._state.set_write_phase(ctx.operation_id, "failed")
+                ctx.status = CommitStatus.ABORTED
+        except BaseException:
+            ctx.status = CommitStatus.IN_DOUBT
+            try:
+                self._state.set_write_phase(ctx.operation_id, "in_doubt")
+            except Exception:
+                logger.exception("Could not record unresolved abort")
+            raise
         finally:
-            if ctx._lock_ctx is not None:
-                lock_id = ctx._lock_ctx.lock_id
-                ctx._lock_ctx = None
-                self._lock_mgr.release_write_lock(lock_id)
+            self._release(ctx)
 
     def recover(self, startup: bool = True) -> list[dict[str, Any]]:
-        """崩溃恢复：扫描遗留临时文件，按哈希和操作记录恢复。
-
-        对每个符合条件的 ``.cat_partial`` 文件：
-
-        - **无对应操作记录** → 视为孤儿临时文件，直接清理（ABORTED）
-        - **操作状态 PREPARED** → 哈希匹配则 ABORTED（清理），否则 IN_DOUBT（冻结）
-        - **操作状态 COMMITTED** → 清理临时文件
-        - **操作状态 failed** → 清理临时文件
-        - **无匹配 + 哈希无法验证** → IN_DOUBT（冻结）
-
-        冻结的路径记录在返回列表中，需管理员手动处置。
-
-        Args:
-            startup: 是否在启动时调用。为 ``True`` 时扫描整个工程根；
-                    为 ``False`` 时仅扫描已知路径（保留供增量使用）。
-
-        Returns:
-            冻结的路径列表（``IN_DOUBT`` 状态的条目）。
-            每项为 ``{"path": str, "reason": str}``。
-        """
-        frozen: list[dict[str, Any]] = []
-
+        """Reconcile exact persisted operations; never guess by filename."""
         if not startup:
-            return frozen
-
-        # 1. 扫描工程根下所有 .cat_partial 文件
-        partial_files = _find_partial_files(self._project_root)
-        if not partial_files:
-            return frozen
-
-        logger.info(
-            "Crash recovery: found %d partial temp file(s)",
-            len(partial_files),
-        )
-
-        # 2. 逐一处理
-        for abs_path, rel_dir, basename in partial_files:
-            target_rel = _extract_target_path(basename)
-            if not target_rel:
-                # 无法提取目标路径，强制冻结
-                frozen.append({
-                    "path": abs_path,
-                    "reason": "Cannot extract target path from temp filename",
-                })
+            return []
+        frozen = []
+        st = os.stat(self._project_root)
+        identity = f"{st.st_dev}:{st.st_ino}"
+        for intent in self._state.pending_write_intents():
+            if intent["root_identity"] != identity:
                 continue
-
-            # 查询是否有匹配的操作记录（显式 request_id=基名，或自动生成的 "基名#随机"）
-            ops = self._state.get_operation(target_rel) or self._find_auto_operation(
-                target_rel,
-            )
-            if ops is None:
-                # 无操作记录 → 孤儿临时文件，直接清理
-                logger.info("Recovery: cleaning orphan temp file %s", abs_path)
-                _cleanup_temp_path(abs_path)
-                continue
-
-            op_status = ops.get("status", "")
-
-            if op_status == "committed":
-                # 已提交：清理临时文件
-                logger.info("Recovery: cleanup temp for committed op %s", abs_path)
-                _cleanup_temp_path(abs_path)
-
-            elif op_status == "prepared":
-                # 尝试计算临时文件哈希与操作记录比对
-                temp_hash = _hash_file_at_path(abs_path)
-                op_hash = ops.get("input_digest")
-                if temp_hash is not None and op_hash is not None and temp_hash == op_hash:
-                    # 哈希匹配 → 写入已完整，但未提交 → 安全清理（ABORTED）
-                    logger.info(
-                        "Recovery: hash match for prepared op %s, cleaning temp",
-                        abs_path,
-                    )
-                    _cleanup_temp_path(abs_path)
-                else:
-                    # 哈希不匹配或无法计算 → IN_DOUBT（冻结）
-                    frozen.append({
-                        "path": abs_path,
-                        "reason": (
-                            f"Prepared operation {ops.get('id', '?')} "
-                            f"hash mismatch or unreadable; target={target_rel}"
-                        ),
-                    })
-                    logger.warning(
-                        "Recovery: IN_DOUBT temp file %s for op %s",
-                        abs_path,
-                        ops.get("id", "?"),
-                    )
-
-            elif op_status == "failed":
-                # 已标记失败 → 清理临时文件
-                logger.info("Recovery: cleanup temp for failed op %s", abs_path)
-                _cleanup_temp_path(abs_path)
-
-            else:
-                # 未知状态 → 冻结
-                frozen.append({
-                    "path": abs_path,
-                    "reason": f"Unknown operation status '{op_status}'",
-                })
-
-        if frozen:
-            logger.warning(
-                "Crash recovery: %d path(s) frozen in IN_DOUBT state",
-                len(frozen),
-            )
-
+            oid = intent["operation_id"]
+            try:
+                with self._resolver.resolve(intent["path"]) as rp:
+                    target = self._file_evidence(rp.dir_fd, rp.name)
+                    temp = self._file_evidence(rp.dir_fd, intent["temp_name"])
+                    wanted = (intent["temp_identity"], intent["after_hash"])
+                    if intent["phase"] != "ready" and target == wanted and temp in (None, wanted):
+                        if temp is not None:
+                            os.unlink(intent["temp_name"], dir_fd=rp.dir_fd)
+                        os.fsync(rp.dir_fd)
+                        self._state.set_write_phase(oid, "committed")
+                        continue
+                    old_hash = target[1] if target else None
+                    if old_hash == intent["before_hash"] and temp == wanted:
+                        os.unlink(intent["temp_name"], dir_fd=rp.dir_fd)
+                        os.fsync(rp.dir_fd)
+                        self._state.set_write_phase(oid, "failed")
+                        continue
+                    if intent["phase"] == "ready" and temp is None and old_hash == intent["before_hash"]:
+                        self._state.set_write_phase(oid, "failed")
+                        continue
+                raise CatError(ErrorCode.OPERATION_FAILED, "Uncertain file evidence")
+            except Exception:
+                self._state.set_write_phase(oid, "in_doubt")
+                frozen.append({"path": intent["path"], "reason": "Unresolved write"})
+        # Unknown old-format temporary files are deliberately preserved.
         return frozen
-
-    # ------------------------------------------------------------------
-    # 内部方法
-    # ------------------------------------------------------------------
-
-    def _find_auto_operation(self, target_basename: str) -> dict[str, Any] | None:
-        """按自动生成的 request_id 前缀（``基名#``）查找最近一条操作记录。
-
-        Args:
-            target_basename: 目标文件基名。
-
-        Returns:
-            操作记录字典；不存在时 ``None``。
-        """
-        pattern = (
-            target_basename.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            + _AUTO_REQ_SEP + "%"
-        )
-        row = self._state.get_connection().execute(
-            "SELECT * FROM operations WHERE request_id LIKE ? ESCAPE '\\' "
-            "ORDER BY started_at DESC LIMIT 1",
-            (pattern,),
-        ).fetchone()
-        return dict(row) if row is not None else None
 
     def _backup_file(
         self,
