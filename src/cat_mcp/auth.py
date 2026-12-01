@@ -22,7 +22,7 @@ from mcp.server.auth.provider import AccessToken, TokenVerifier
 from pydantic import AnyHttpUrl
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from cat_mcp.config import AppConfig
+from cat_mcp.config import AppConfig, is_loopback_host, split_listen
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +170,9 @@ class HostOriginValidator:
     """
 
     def __init__(self, public_url: str, allowed_origins: list[str] | None = None) -> None:
-        self._public_host = urlparse(public_url).hostname or ""
+        parsed = urlparse(public_url)
+        self._public_host = parsed.hostname or ""
+        self._public_origin = f"{parsed.scheme}://{parsed.netloc}"
         self._allowed_origins = frozenset(allowed_origins or [])
 
     def validate(self, host: str | None, origin: str | None) -> str | None:
@@ -187,28 +189,37 @@ class HostOriginValidator:
         if not host:
             return "Missing Host header"
 
-        # Extract hostname (strip port if present)
-        hostname = host.split(":")[0].lower()
+        # Parse Host as an authority, not a colon-delimited string (IPv6).
+        try:
+            parsed = urlparse("//" + host)
+            hostname = parsed.hostname
+            _ = parsed.port
+            if not hostname or parsed.username is not None or parsed.password is not None:
+                raise ValueError("invalid authority")
+            if parsed.path or parsed.params or parsed.query or parsed.fragment:
+                raise ValueError("invalid authority")
+        except ValueError:
+            return "Invalid Host header"
 
-        # Always allow loopback addresses (used for local development)
-        if hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        if is_loopback_host(hostname, allow_localhost=True):
             return None
-
-        # Accept the configured public URL's hostname
-        if hostname == self._public_host.lower():
+        if hostname.lower() == self._public_host.lower():
             return None
-
-        # Also accept hosts ending in a known suffix (e.g. *.example.com
-        # matching the public host)
         if self._public_host and hostname.endswith(f".{self._public_host}"):
             return None
+        return "Invalid Host header"
 
-        return f"Invalid Host header: {host!r}"
-
-        # Origin validation is intentionally omitted here — it is handled by
-        # the ``allowed_origins`` check via the CORS middleware.  The Bearer
-        # token validation already gates access on authentication, so Origin
-        # alone is not a sufficient attack surface to block on.
+    def validate_local_origin(self, host: str, origin: str | None) -> str | None:
+        """Unauthenticated development traffic must not be cross-origin."""
+        try:
+            hostname = urlparse("//" + host).hostname
+        except ValueError:
+            return "Invalid Host header"
+        if not is_loopback_host(hostname, allow_localhost=True):
+            return "Invalid Host header"
+        if origin is not None and origin != self._public_origin and origin not in self._allowed_origins:
+            return "Invalid Origin header"
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -217,40 +228,19 @@ class HostOriginValidator:
 
 
 def _is_loopback_request(scope: Scope) -> bool:
-    """Check if the request came from a loopback address.
+    """Use only the direct peer; forwarded requests require authentication.
 
-    Checks the ASGI ``client`` key first, then falls back to the ``Host``
-    header (useful for test clients and reverse proxies).
-
-    Args:
-        scope: ASGI scope dict.
-
-    Returns:
-        ``True`` if the client or host header indicates a loopback address.
+    The CLI disables Uvicorn proxy header processing in anonymous mode.
+    Host and server addresses are never evidence of the client's identity.
     """
-    # Check ASGI client address
     client = scope.get("client")
-    if client:
-        host = client[0]
-        if host in ("127.0.0.1", "::1", "localhost", "0.0.0.0"):
-            return True
-
-    # Fallback: check the Host header (covers TestClient and proxies)
-    headers = scope.get("headers", [])
-    for key, value in headers:
-        if key.lower() == b"host":
-            hostname = value.decode("utf-8", errors="replace").split(":")[0].lower()
-            if hostname in ("127.0.0.1", "::1", "localhost", "0.0.0.0"):
-                return True
-            break
-
-    # Also check server address
-    server = scope.get("server")
-    if server:
-        host = server[0]
-        if host in ("127.0.0.1", "::1", "localhost", "0.0.0.0"):
-            return True
-    return False
+    if not client or not is_loopback_host(client[0]):
+        return False
+    return not any(
+        key.lower() == b"forwarded" or key.lower().startswith(b"x-forwarded-")
+        or key.lower() == b"x-real-ip"
+        for key, _ in scope.get("headers", [])
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -313,26 +303,33 @@ class AuthMiddleware:
             await self._app(scope, receive, send)
             return
 
-        # If auth is not required and this is a loopback request, allow
-        if not self._config.auth.require_auth and _is_loopback_request(scope):
-            logger.debug("Auth bypassed: loopback request with require_auth=False")
-            # Set default subject for downstream SubjectContextMiddleware
-            scope["user"] = scope.get("user", "local-dev")
-            scope["auth_info"] = {
-                "client_id": "local-dev",
-                "subject": "local-dev",
-                "scopes": None,
-            }
-            await self._app(scope, receive, send)
-            return
-
-        # Validate Host header
+        # Host validation applies to authenticated and anonymous MCP requests.
         host = self._get_header(scope, "host")
         origin = self._get_header(scope, "origin")
         host_error = self._host_validator.validate(host, origin)
         if host_error:
             logger.warning("Host validation failed: %s", host_error)
             await self._send_json_error(send, 401, host_error)
+            return
+
+        listen_host, _ = split_listen(self._config.server.listen)
+        if (
+            not self._config.auth.require_auth
+            and is_loopback_host(listen_host, allow_localhost=True)
+            and _is_loopback_request(scope)
+        ):
+            local_error = self._host_validator.validate_local_origin(host or "", origin)
+            if local_error:
+                await self._send_json_error(send, 401, local_error)
+                return
+            logger.debug("Auth bypassed: direct loopback development request")
+            scope["user"] = "local-dev"
+            scope["auth_info"] = {
+                "client_id": "local-dev",
+                "subject": "local-dev",
+                "scopes": None,
+            }
+            await self._app(scope, receive, send)
             return
 
         # Extract Bearer token

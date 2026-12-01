@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import tomllib
@@ -21,6 +22,36 @@ from typing import Any
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+def is_loopback_host(host: str | None, *, allow_localhost: bool = False) -> bool:
+    """Recognise loopback IPs, including IPv4-mapped IPv6; never trust wildcards."""
+    if not host:
+        return False
+    if allow_localhost and host.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
+def split_listen(value: str) -> tuple[str, int]:
+    """Parse the exact host/port used by the CLI, including bracketed IPv6."""
+    host, sep, port = value.rpartition(":")
+    if not sep or not host or not port.isascii() or not port.isdigit():
+        raise ValueError("listen must be in host:port format")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or any(c.isspace() or c in "[]/" for c in host):
+        raise ValueError("invalid listen host")
+    number = int(port)
+    if not 1 <= number <= 65535:
+        raise ValueError("listen port must be 1-65535")
+    return host, number
+
 
 # ---------------------------------------------------------------------------
 # Configuration models
@@ -43,14 +74,7 @@ class ServerConfig(BaseModel):
     def _check_listen_format(cls, v: str) -> str:
         """Validate listen is host:port and port is 1-65535."""
         # 依据: Task-R-20261126012656435-P0
-        if ":" not in v:
-            raise ValueError(f"listen must be in host:port format, got {v!r}")
-        port_str = v.rsplit(":", 1)[-1]
-        if not port_str.isdigit():
-            raise ValueError(f"port must be numeric, got {port_str!r}")
-        port = int(port_str)
-        if not 1 <= port <= 65535:
-            raise ValueError(f"port must be 1-65535, got {port}")
+        split_listen(v)
         return v
 
     @field_validator("public_url")
@@ -390,10 +414,10 @@ class AppConfig(BaseModel):
         # 依据: Task-R-20261126012656435-P0
         if not self.auth.require_auth:
             public_url = self.server.public_url
-            # Only reject if the URL is not a typical loopback / local
-            # address.  This catches the obvious case; production-grade
-            # checks would also resolve DNS, but that is out of scope.
-            if not self._is_local_url(public_url):
+            host, _ = split_listen(self.server.listen)
+            if not self._is_local_url(public_url) or not is_loopback_host(
+                host, allow_localhost=True
+            ):
                 raise ValueError(
                     "public servers must enable authentication "
                     "(auth.require_auth = true)"
@@ -422,12 +446,11 @@ class AppConfig(BaseModel):
         like ``127.0.0.1.evil.com``.
         """
         # 依据: Task-R-20261126012656435-P0
-        local_hosts = frozenset({"127.0.0.1", "localhost", "0.0.0.0", "::1"})
         try:
             hostname = urlparse(url).hostname
-        except Exception:
+        except ValueError:
             return False
-        return hostname in local_hosts if hostname else False
+        return is_loopback_host(hostname, allow_localhost=True)
 
 
 # ---------------------------------------------------------------------------

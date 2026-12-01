@@ -129,21 +129,19 @@ def main(argv: list[str] | None = None) -> int:
         app = create_app(config, db_path=db_path)
     else:
         app = create_app(config)
-    # 支持 IPv6 地址（如 [::1]:8765）
-    # 依据: Task-R-20261126012656436-P0
-    listen = config.server.listen
-    if listen.startswith("["):
-        host = listen.split("]")[0][1:]
-        port = int(listen.split("]")[1].lstrip(":"))
-    else:
-        host, port_str = listen.rsplit(":", 1)
-        port = int(port_str)
+    from cat_mcp.config import split_listen
+
+    host, port = split_listen(config.server.listen)
+    # Do not rely on DNS/hosts resolution for anonymous localhost binding.
+    if not config.auth.require_auth and host.lower() == "localhost":
+        host = "127.0.0.1"
 
     uvicorn.run(
         app,
         host=host,
         port=port,
         log_level="info",
+        proxy_headers=config.auth.require_auth,
     )
     return 0
 
